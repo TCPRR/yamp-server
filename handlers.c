@@ -67,9 +67,7 @@ int GenerateID_Inline(char* id) {
 int GenerateID(char** id) {
 	if (!id)
 		return 0;
-	if (!*id) {
-		*id = malloc(13);
-	}
+	*id = malloc(13);
 	int ok = GenerateID_Inline(*id);
 	if (!ok) {
 		free(*id);
@@ -122,7 +120,6 @@ int GenerateUploadToken_Inline(char* id) {
 
 	return 1;
 }
-
 cJSON* CreateStatusJSON(YampStatus* status) {
 	cJSON* stat = cJSON_CreateObject();
 	cJSON_AddStringToObject(stat, "status", status->status);
@@ -188,11 +185,11 @@ YampStatus* CreateOnlineStatus() {
 cJSON* CreateUserJSON(YampUser* user) {
 	cJSON* obj = cJSON_CreateObject();
 
-	cJSON_AddStringToObject(obj, "id", user->id);
-	cJSON_AddStringToObject(obj, "name", user->username);
-	cJSON_AddStringToObject(obj, "display_name", user->displayname);
-	cJSON_AddStringToObject(obj, "description", user->description);
-	cJSON_AddStringToObject(obj, "avatar", user->pfp);
+	cJSON_AddNullableStringToObject(obj, "id", user->id);
+	cJSON_AddNullableStringToObject(obj, "name", user->username);
+	cJSON_AddNullableStringToObject(obj, "display_name", user->displayname);
+	cJSON_AddNullableStringToObject(obj, "description", user->description);
+	cJSON_AddNullableStringToObject(obj, "avatar", user->pfp);
 
 	cJSON* status_obj = CreateStatusJSON(user->status);
 	cJSON_AddItemToObject(obj, "status", status_obj);
@@ -328,7 +325,9 @@ char* GetSpaceIDFromName(char* name) {
 	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
 	sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
 	if (sqlite3_step(stmt) == SQLITE_ROW) {
-		return strdup(sqlite3_column_text(stmt, 0));
+		char* str = strdup(sqlite3_column_text(stmt, 0));
+		sqlite3_finalize(stmt);
+		return str;
 	}
 	sqlite3_finalize(stmt);
 	return NULL;
@@ -339,7 +338,9 @@ char* GetUserIDFromName(char* name) {
 	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
 	sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
 	if (sqlite3_step(stmt) == SQLITE_ROW) {
-		return strdup(sqlite3_column_text(stmt, 0));
+		char* str = strdup(sqlite3_column_text(stmt, 0));
+		sqlite3_finalize(stmt);
+		return str;
 	}
 	sqlite3_finalize(stmt);
 	return NULL;
@@ -377,11 +378,11 @@ int CreateSpaceObjectFromID(char* id, cJSON** output) {
 
 	if (sqlite3_step(stmt) == SQLITE_ROW) {
 		*output = cJSON_CreateObject();
-		cJSON_AddStringToObject(*output, "id", id);
-		cJSON_AddStringToObject(*output, "name",
-								(char*)sqlite3_column_text(stmt, 0));
-		cJSON_AddStringToObject(*output, "display_name",
-								(char*)sqlite3_column_text(stmt, 1));
+		cJSON_AddNullableStringToObject(*output, "id", id);
+		cJSON_AddNullableStringToObject(*output, "name",
+										(char*)sqlite3_column_text(stmt, 0));
+		cJSON_AddNullableStringToObject(*output, "display_name",
+										(char*)sqlite3_column_text(stmt, 1));
 		sqlite3_finalize(stmt);
 		return 1;
 	} else {
@@ -542,7 +543,7 @@ int IsSpaceNameExisting(const char* space) {
 	sqlite3_finalize(stmt);
 	return real;
 }
-int CreateFriendsListFromUserID(const char* id, cJSON** output) {
+cJSON* CreateFriendsListJSONFromUserID(const char* id) {
 	const char* sql = "SELECT sender, accepter FROM friendship WHERE sender "
 					  "= ? OR accepter = ?";
 	sqlite3_stmt* stmt;
@@ -556,7 +557,6 @@ int CreateFriendsListFromUserID(const char* id, cJSON** output) {
 
 	cJSON* array = cJSON_CreateArray();
 	while (sqlite3_step(stmt) == SQLITE_ROW) {
-
 		char* p1 = sqlite3_column_text(stmt, 0);
 		char* p2 = sqlite3_column_text(stmt, 1);
 		char* friend;
@@ -565,7 +565,7 @@ int CreateFriendsListFromUserID(const char* id, cJSON** output) {
 		} else if (strcmp(p2, id) != 0) {
 			friend = p2;
 		} else {
-			return 0;
+			return NULL;
 		}
 		cJSON* userObj;
 		if (CreateUserJSONFromID(friend, &userObj)) {
@@ -573,8 +573,7 @@ int CreateFriendsListFromUserID(const char* id, cJSON** output) {
 		}
 	}
 	sqlite3_finalize(stmt);
-	*output = array;
-	return 1;
+	return array;
 }
 static cJSON* CreateMembersArray(cJSON* obj, YampUser* const* people, int n) {
 	cJSON* arr = cJSON_AddArrayToObject(obj, "members");
@@ -591,51 +590,9 @@ static cJSON* CreateMembersArray(cJSON* obj, YampUser* const* people, int n) {
 	return arr;
 }
 
-cJSON* CreateConvObject(const YampChannel* conv) {
-	char addr_id[2 * 16 + 2];
-	int n;
-
-	switch (conv->type) {
-	case YAMP_DM:
-		if (conv->npeople != 2)
-			return NULL;
-		n = 2;
-		{
-			const char* a = conv->people[0]->id;
-			const char* b = conv->people[1]->id;
-			if (strncmp(a, b, 16) > 0) {
-				const char* t = a;
-				a = b;
-				b = t;
-			}
-			snprintf(addr_id, sizeof addr_id, "%s|%s", a, b);
-		}
-		break;
-	case YAMP_GC:
-		n = conv->npeople;
-		snprintf(addr_id, sizeof addr_id, "&%s", conv->id);
-		break;
-	default:
-		return NULL;
-	}
-	cJSON* obj = cJSON_CreateObject();
-	if (!obj)
-		return NULL;
-
-	if (conv->name) {
-		cJSON_AddStringToObject(obj, "name", conv->name);
-	}
-
-	if (!cJSON_AddStringToObject(obj, "id", addr_id) ||
-		!cJSON_AddNumberToObject(obj, "type", conv->type) ||
-		!CreateMembersArray(obj, conv->people, n)) {
-		cJSON_Delete(obj);
-		return NULL;
-	}
-	return obj;
-}
 void FreeChannelMembers(YampChannel* c) {
-	if (!c) return;
+	if (!c)
+		return;
 	for (int i = 0; i < c->npeople; i++)
 		FreeUserObject(c->people[i]);
 	free(c->people);
@@ -650,90 +607,78 @@ int CreateConvListFromUserID(const char* id, cJSON** output) {
 		"SELECT \"user-id\" FROM \"user-gc\" WHERE \"gc-id\" = ?1";
 
 	cJSON* array = cJSON_CreateArray();
-	if (!array) return 0;
+	if (!array)
+		return 0;
 
 	sqlite3_stmt *st = NULL, *ms = NULL;
 	YampChannel* conv = NULL;
 	int rc;
 
 	conv = calloc(1, sizeof *conv);
-	if (!conv) goto fail;
+	if (!conv)
+		goto fail;
 	conv->people = calloc(2, sizeof(YampUser*));
-	if (!conv->people) goto fail;
+	if (!conv->people)
+		goto fail;
 	conv->type = YAMP_DM;
 	conv->npeople = 2;
 
-	if (sqlite3_prepare_v2(DB, dm_sql, -1, &st, NULL) != SQLITE_OK) goto fail;
+	if (sqlite3_prepare_v2(DB, dm_sql, -1, &st, NULL) != SQLITE_OK)
+		goto fail;
 	sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
 
 	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
 		const char* a = (const char*)sqlite3_column_text(st, 0);
 		const char* b = (const char*)sqlite3_column_text(st, 1);
-		if (!a || !b) continue;
+		if (!a || !b)
+			continue;
 
 		if (CreateUserObjectFromID(a, &conv->people[0]) &&
-		    CreateUserObjectFromID(b, &conv->people[1])) {
-			cJSON* obj = CreateConvObject(conv);
+			CreateUserObjectFromID(b, &conv->people[1])) {
+			char* id = MakeDMChannel(a, b);
+			strcpy(conv->id, id);
+			free(id);
+			cJSON* obj = CreateChannelJSON(conv);
 			if (obj && !cJSON_AddItemToArray(array, obj))
 				cJSON_Delete(obj);
 		}
-		FreeUserObject(conv->people[0]); conv->people[0] = NULL;
-		FreeUserObject(conv->people[1]); conv->people[1] = NULL;
+		FreeUserObject(conv->people[0]);
+		conv->people[0] = NULL;
+		FreeUserObject(conv->people[1]);
+		conv->people[1] = NULL;
 	}
-	if (rc != SQLITE_DONE) goto fail;
-	sqlite3_finalize(st); st = NULL;
-	FreeChannelMembers(conv);  conv = NULL;
+	if (rc != SQLITE_DONE)
+		goto fail;
+	sqlite3_finalize(st);
+	st = NULL;
+	FreeChannelObject(conv);
+	conv = NULL;
 
-	if (sqlite3_prepare_v2(DB, gc_sql, -1, &st, NULL) != SQLITE_OK) goto fail;
+	if (sqlite3_prepare_v2(DB, gc_sql, -1, &st, NULL) != SQLITE_OK)
+		goto fail;
 	sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
 
 	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
 		const char* gid = (const char*)sqlite3_column_text(st, 0);
-		if (!gid) continue;
-
-		size_t cap = 8;
-		conv = calloc(1, sizeof *conv);
-		if (!conv) goto fail;
-		conv->people = calloc(cap, sizeof(YampUser*));
-		if (!conv->people) goto fail;
-		conv->type = YAMP_GC;
-		snprintf(conv->id, sizeof conv->id, "%s", gid);
-
-		if (sqlite3_prepare_v2(DB, mem_sql, -1, &ms, NULL) != SQLITE_OK) goto fail;
-		sqlite3_bind_text(ms, 1, gid, -1, SQLITE_STATIC);
-
-		int mrc;
-		while ((mrc = sqlite3_step(ms)) == SQLITE_ROW) {
-			const char* uid = (const char*)sqlite3_column_text(ms, 0);
-			if (!uid) continue;
-
-			if ((size_t)conv->npeople == cap) {
-				YampUser** g = realloc(conv->people, cap * 2 * sizeof *g);
-				if (!g) goto fail;
-				conv->people = g;
-				memset(g + cap, 0, cap * sizeof *g);
-				cap *= 2;
-			}
-			if (CreateUserObjectFromID(uid, &conv->people[conv->npeople]))
-				conv->npeople++;
-		}
-		sqlite3_finalize(ms); ms = NULL;
-		if (mrc != SQLITE_DONE) goto fail;
-
-		cJSON* obj = CreateConvObject(conv);
-		if (obj && !cJSON_AddItemToArray(array, obj))
-			cJSON_Delete(obj);
-
-		FreeChannelMembers(conv); conv = NULL;
+		if (!gid)
+			continue;
+		YampChannel* gc = CreateChannelObjectFromID(gid);
+		if (!gc)
+			continue;
+		cJSON* gc_json = CreateChannelJSON(gc);
+		cJSON_AddItemToArray(array, gc_json);
+		FreeChannelObject(gc);
 	}
-	if (rc != SQLITE_DONE) goto fail;
+	if (rc != SQLITE_DONE)
+		goto fail;
 
 	sqlite3_finalize(st);
 	*output = array;
 	return 1;
 
 fail:
-	fprintf(stderr, "CreateConvListFromUserID failed: %s\n", sqlite3_errmsg(DB));
+	fprintf(stderr, "CreateConvListFromUserID failed: %s\n",
+			sqlite3_errmsg(DB));
 	sqlite3_finalize(ms);
 	sqlite3_finalize(st);
 	FreeChannelMembers(conv);
@@ -772,7 +717,9 @@ int CreateSpacesListFromUsername(const char* name, cJSON** output) {
 	if (!id) {
 		return 0;
 	}
-	return CreateSpacesListFromID(id, output);
+	int ret = CreateSpacesListFromID(id, output);
+	free(id);
+	return ret;
 }
 
 typedef struct {
@@ -788,80 +735,6 @@ static ChannelRow* FindRowByID(ChannelRow* rows, size_t count, const char* id) {
 		}
 	}
 	return NULL;
-}
-
-int CreateChannelsListFromName(const char* name, cJSON** output) {
-	const char* sql = "SELECT pos, name, type, parent, id FROM channels WHERE "
-					  "space = ? ORDER BY pos ASC";
-	sqlite3_stmt* stmt;
-
-	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK) {
-		return 0;
-	}
-
-	sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
-
-	ChannelRow* rows = NULL;
-	int count = 0, capacity = 0;
-
-	while (sqlite3_step(stmt) == SQLITE_ROW) {
-		const char* cname = (const char*)sqlite3_column_text(stmt, 1);
-		const char* cparent = (const char*)sqlite3_column_text(stmt, 3);
-		const char* cid = (const char*)sqlite3_column_text(stmt, 4);
-
-		cJSON* item = cJSON_CreateObject();
-		cJSON_AddNumberToObject(item, "position", sqlite3_column_int(stmt, 0));
-		cJSON_AddStringToObject(item, "name", cname ? cname : "");
-		cJSON_AddStringToObject(item, "id", cid ? cid : "");
-		cJSON_AddNumberToObject(item, "type", sqlite3_column_int(stmt, 2));
-		if (cparent) {
-			cJSON_AddStringToObject(item, "parent", cparent);
-		} else {
-			cJSON_AddNullToObject(item, "parent");
-		}
-		cJSON_AddItemToObject(item, "children", cJSON_CreateArray());
-
-		if (count == capacity) {
-			capacity = capacity ? capacity * 2 : 16;
-			ChannelRow* grown = realloc(rows, capacity * sizeof(ChannelRow));
-			if (!grown) {
-				sqlite3_finalize(stmt);
-				return 0;
-			}
-			rows = grown;
-		}
-		rows[count].name = cname ? strdup(cname) : NULL;
-		rows[count].id = cid ? strdup(cid) : NULL;
-		rows[count].parent = cparent ? strdup(cparent) : NULL;
-		rows[count].item = item;
-		count++;
-	}
-	sqlite3_finalize(stmt);
-
-	cJSON* root = cJSON_CreateArray();
-	for (size_t i = 0; i < count; i++) {
-		cJSON* item = rows[i].item;
-		ChannelRow* parentRow =
-			rows[i].parent ? FindRowByID(rows, count, rows[i].parent) : NULL;
-
-		if (parentRow) {
-			cJSON* children =
-				cJSON_GetObjectItemCaseSensitive(parentRow->item, "children");
-			cJSON_AddItemToArray(children, item);
-		} else {
-			cJSON_AddItemToArray(root, item);
-		}
-	}
-
-	for (size_t i = 0; i < count; i++) {
-		free(rows[i].id);
-		free(rows[i].name);
-		free(rows[i].parent);
-	}
-	free(rows);
-
-	*output = root;
-	return 1;
 }
 
 int CreateUserSelfJSONFromID(char* name, cJSON** output) {
@@ -898,17 +771,13 @@ cJSON* ListSpaceMembersJSONFromID(char* id) {
 	return members;
 }
 int CanAccessChat(const YampUser* usr, char* id) {
-	chat cchat;
-	int ok = YAMPProcessWhere(id, usr->id, &cchat);
-	if (!ok) {
-		return 0;
-	}
-	if (YAMP_IS_SPACE_TYPE(cchat.type)) {
+	int type = GetChannelTypeFromID(id);
+	if (YAMP_IS_SPACE_TYPE(type)) {
 		return IsInSpaceViaUserID(usr->id, GetSpaceFromChannelID(id));
 	}
-	switch (cchat.type) {
+	switch (type) {
 	case YAMP_GC:
-		return IsInGC(usr->id, cchat.GC_ID);
+		return IsInGC(usr->id, id);
 	case YAMP_DM:
 		return 1; // its validified in YAMPProcessWhere
 	default:
@@ -1433,14 +1302,18 @@ void InsertMessage(YampMessage* msg) {
 }
 YampChannel* BuildDMConv(const char* a, const char* b) {
 	YampChannel* conv = calloc(1, sizeof *conv);
-	if (!conv) return NULL;
+	if (!conv)
+		return NULL;
 	conv->people = calloc(2, sizeof(YampUser*));
-	if (!conv->people) { free(conv); return NULL; }
+	if (!conv->people) {
+		free(conv);
+		return NULL;
+	}
 	conv->type = YAMP_DM;
 	conv->npeople = 2;
 	if (!CreateUserObjectFromID(a, &conv->people[0]) ||
-	    !CreateUserObjectFromID(b, &conv->people[1])) {
-		FreeUserObject(conv->people[0]);   // NULL-safe
+		!CreateUserObjectFromID(b, &conv->people[1])) {
+		FreeUserObject(conv->people[0]); // NULL-safe
 		free(conv->people);
 		free(conv);
 		return NULL;
@@ -1449,23 +1322,60 @@ YampChannel* BuildDMConv(const char* a, const char* b) {
 }
 
 void FreeDMConv(YampChannel* conv) {
-	if (!conv) return;
+	if (!conv)
+		return;
 	FreeUserObject(conv->people[0]);
 	FreeUserObject(conv->people[1]);
 	free(conv->people);
 	free(conv);
 }
-int CreateDM(char* starter, char* recipient) {
-	const char* sql =
-		"INSERT INTO \"dm\" (\"starter\", \"recipient\") VALUES (?, ?)";
-	sqlite3_stmt* stmt;
-	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
-	sqlite3_bind_text(stmt, 1, starter, -1, SQLITE_STATIC);
-	sqlite3_bind_text(stmt, 2, recipient, -1, SQLITE_STATIC);
-	sqlite3_step(stmt);
+char* CreateDM(char* starter, char* recipient) {
+	if (!starter || !recipient || strcmp(starter, recipient) == 0)
+		return NULL;
+
+	char* id = MakeDMChannel(starter, recipient);
+	if (!id)
+		return NULL;
+
+	sqlite3_stmt* stmt = NULL;
+	int rc;
+
+	if (sqlite3_exec(DB, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+		goto fail_noroll;
+
+	int had = HasDMs((char*)starter, (char*)recipient);
+	if (!had) {
+		if (!RegisterUnifiedChannel(id, 0)) {
+			goto fail;
+		}
+		if (sqlite3_prepare_v2(
+				DB,
+				"INSERT INTO \"dm\" (\"starter\", \"recipient\") VALUES (?, ?)",
+				-1, &stmt, NULL) != SQLITE_OK)
+			goto fail;
+		sqlite3_bind_text(stmt, 1, starter, -1, SQLITE_STATIC);
+		sqlite3_bind_text(stmt, 2, recipient, -1, SQLITE_STATIC);
+		rc = sqlite3_step(stmt);
+		sqlite3_finalize(stmt);
+		stmt = NULL;
+		if (rc != SQLITE_DONE)
+			goto fail;
+	}
+
+	if (sqlite3_exec(DB, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+		goto fail;
+	return id;
+
+fail:
+	free(id);
 	sqlite3_finalize(stmt);
-	return 1;
+	sqlite3_exec(DB, "ROLLBACK", NULL, NULL, NULL);
+	return NULL;
+fail_noroll:
+	free(id);
+	return NULL;
 }
+
 int HasDMs(char* starter, char* recipient) {
 	const char* sql =
 		"SELECT 1 FROM \"dm\" WHERE (\"starter\" = ? AND \"recipient\" = ?) OR "
@@ -1510,58 +1420,618 @@ char* JoinUsernames(const YampUser* people, int n) {
 	*p = '\0';
 	return out;
 }
-YampChannel* CreateChannelObjectFromID(char* id){
-	int type = GuessChannelType(id);
-	if(type == YAMP_GC){
-	} else if (type == YAMP_DM){
-
-	} else if (YAMP_IS_SPACE_TYPE(type)){
-
-	}
-}
-cJSON* CreateChannelJSONFromID(char* id){
-}
-void CreateGC(YampUser* creator, int ninitmember, YampUser** initmembers) {
-	const char* sql = "INSERT INTO \"gc\" (\"id\", \"owner\") VALUES (?, ?)";
+uint64_t GetChannelTypeFromID(const char* id) {
+	const char* sql = "SELECT type FROM unified_channels WHERE id=?";
 	sqlite3_stmt* stmt;
 	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
-	char* id = NULL;
-	GenerateID(&id);
-	//  char* initialname = JoinUserNames(initmembers, ninitmember);
-	// sqlite3_bind_text(stmt, 1, initialname, -1, SQLITE_STATIC);
 	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
-	sqlite3_bind_text(stmt, 2, creator->id, -1, SQLITE_STATIC);
-	sqlite3_step(stmt);
+	int rc = sqlite3_step(stmt);
+	if (rc != SQLITE_ROW) {
+		sqlite3_finalize(stmt);
+		return -1;
+	}
+	int type = sqlite3_column_int(stmt, 0);
 	sqlite3_finalize(stmt);
+	return type;
+}
+int RegisterUnifiedChannel(char* id, int type) {
+	sqlite3_stmt* stmt = NULL;
+	if (sqlite3_prepare_v2(
+			DB, "INSERT INTO unified_channels (id, type) VALUES (?, ?)", -1,
+			&stmt, NULL) != SQLITE_OK)
+		return 0;
 
-	for (int i = 0; i < ninitmember + 1; i++) {
-		YampUser* usr = i == 0 ? creator : initmembers[i - 1];
-		const char* memsql =
-			"INSERT INTO \"user-gc\" (\"user-id\", \"gc-id\") VALUES (?, ?)";
-		sqlite3_stmt* memstmt;
-		sqlite3_prepare_v2(DB, memsql, -1, &memstmt, NULL);
-		sqlite3_bind_text(memstmt, 1, usr->id, -1, SQLITE_STATIC);
-		sqlite3_bind_text(memstmt, 2, id, -1, SQLITE_STATIC);
-		sqlite3_step(memstmt);
-		sqlite3_finalize(memstmt);
+	sqlite3_reset(stmt);
+	sqlite3_clear_bindings(stmt);
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+	sqlite3_bind_int(stmt, 2, type);
+	int rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	return rc == SQLITE_DONE;
+}
+int UnregisterUnifiedChannel(char* id) {
+	sqlite3_stmt* stmt = NULL;
+	if (sqlite3_prepare_v2(DB, "DELETE FROM unified_channels WHERE id=?", -1,
+						   &stmt, NULL) != SQLITE_OK)
+		return 0;
+
+	sqlite3_reset(stmt);
+	sqlite3_clear_bindings(stmt);
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+	int rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	return rc == SQLITE_DONE;
+}
+// A version meant for stuff that have opaque IDs, has generation & retry logic
+// due to that
+int RegisterUnifiedChannel_GenRetry(char** id, int type) {
+	*id = NULL;
+	char buf[13];
+	sqlite3_stmt* stmt = NULL;
+	if (sqlite3_prepare_v2(
+			DB, "INSERT INTO unified_channels (id, type) VALUES (?, ?)", -1,
+			&stmt, NULL) != SQLITE_OK)
+		return 0;
+
+	int rc = SQLITE_ERROR;
+	for (int attempt = 0; attempt < 8; attempt++) {
+		if (!GenerateID_Inline(buf))
+			break;
+		sqlite3_reset(stmt);
+		sqlite3_clear_bindings(stmt);
+		sqlite3_bind_text(stmt, 1, buf, -1, SQLITE_STATIC);
+		sqlite3_bind_int(stmt, 2, type);
+		rc = sqlite3_step(stmt);
+		if (rc != SQLITE_CONSTRAINT)
+			break;
+	}
+	sqlite3_finalize(stmt);
+	if (rc != SQLITE_DONE)
+		return 0;
+	*id = strdup(buf);
+	return *id != NULL;
+}
+YampChannel* CreateDMChannelObjectFromID(const char* id) {
+	const char* delim = strchr(id, '|');
+	if (!delim || delim == id || delim[1] == '\0')
+		return NULL;
+
+	size_t len1 = (size_t)(delim - id);
+	char* usr1 = strndup(id, len1);
+	char* usr2 = strdup(delim + 1);
+	YampChannel* ch = calloc(1, sizeof *ch);
+	if (!usr1 || !usr2 || !ch)
+		goto fail;
+
+	ch->people = calloc(2, sizeof(YampUser*));
+	if (!ch->people)
+		goto fail;
+
+	snprintf(ch->id, sizeof ch->id, "%s", id);
+	ch->type = YAMP_DM;
+	ch->npeople = 2;
+
+	if (!CreateUserObjectFromID(usr1, &ch->people[0]) ||
+		!CreateUserObjectFromID(usr2, &ch->people[1]))
+		goto fail;
+
+	free(usr1);
+	free(usr2);
+	return ch;
+
+fail:
+	free(usr1);
+	free(usr2);
+	FreeChannelObject(ch); // NULL-safe, frees people[] and the struct
+	return NULL;
+}
+YampChannel* CreateGCChannelObjectFromID(const char* id) {
+	const char* sql = "SELECT name,owner,icon FROM gc WHERE id=?";
+	sqlite3_stmt* stmt = NULL;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return NULL;
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+
+	if (sqlite3_step(stmt) != SQLITE_ROW) {
+		sqlite3_finalize(stmt);
+		return NULL;
 	}
 
+	YampChannel* ch = calloc(1, sizeof *ch);
+	if (!ch) {
+		sqlite3_finalize(stmt);
+		return NULL;
+	}
+	snprintf(ch->id, sizeof ch->id, "%s", id);
+	ch->type = YAMP_GC;
+	ch->name = dup0((const char*)sqlite3_column_text(stmt, 0));
+	ch->owner = dup0((const char*)sqlite3_column_text(stmt, 1));
+	ch->icon = dup0((const char*)sqlite3_column_text(stmt, 2));
+	sqlite3_finalize(stmt);
 
-	// free(initialname);
+	YampUser** members = NULL;
+	int n = ListGCMembersObjectsFromID((char*)id, &members);
+	ch->people = members; // NULL when n == 0
+	ch->npeople = n;
+	return ch;
+}
+
+char* CreateSpaceChannel(const char* space_id, const char* name, int type,
+						 const char* parent, int pos) {
+	if (!space_id || !name || !YAMP_IS_SPACE_TYPE(type))
+		return NULL;
+
+	char* id = NULL;
+	sqlite3_stmt* stmt = NULL;
+	int rc;
+
+	if (sqlite3_exec(DB, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+		return NULL;
+
+	if (parent) {
+		if (sqlite3_prepare_v2(DB,
+							   "SELECT space, type FROM channels WHERE id = ?",
+							   -1, &stmt, NULL) != SQLITE_OK)
+			goto fail;
+		sqlite3_bind_text(stmt, 1, parent, -1, SQLITE_STATIC);
+		int ok =
+			sqlite3_step(stmt) == SQLITE_ROW &&
+			strcmp((const char*)sqlite3_column_text(stmt, 0), space_id) == 0 &&
+			sqlite3_column_int(stmt, 1) == YAMP_SPACE_CATEGORY;
+		sqlite3_finalize(stmt);
+		stmt = NULL;
+		if (!ok)
+			goto fail;
+	}
+
+	int next = 0;
+	if (sqlite3_prepare_v2(DB,
+						   "SELECT COALESCE(MAX(pos) + 1, 0) FROM channels "
+						   "WHERE space = ?1 AND parent IS ?2",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, space_id, -1, SQLITE_STATIC);
+	if (parent)
+		sqlite3_bind_text(stmt, 2, parent, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 2);
+	if (sqlite3_step(stmt) == SQLITE_ROW)
+		next = sqlite3_column_int(stmt, 0);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+
+	if (pos < 0 || pos > next)
+		pos = next;
+
+	if (pos < next) {
+		if (sqlite3_prepare_v2(
+				DB,
+				"UPDATE channels SET pos = pos + 1 "
+				"WHERE space = ?1 AND parent IS ?2 AND pos >= ?3",
+				-1, &stmt, NULL) != SQLITE_OK)
+			goto fail;
+		sqlite3_bind_text(stmt, 1, space_id, -1, SQLITE_STATIC);
+		if (parent)
+			sqlite3_bind_text(stmt, 2, parent, -1, SQLITE_STATIC);
+		else
+			sqlite3_bind_null(stmt, 2);
+		sqlite3_bind_int(stmt, 3, pos);
+		rc = sqlite3_step(stmt);
+		sqlite3_finalize(stmt);
+		stmt = NULL;
+		if (rc != SQLITE_DONE)
+			goto fail;
+	}
+
+	if (!RegisterUnifiedChannel_GenRetry(&id, type))
+		goto fail;
+
+	if (sqlite3_prepare_v2(
+			DB,
+			"INSERT INTO channels (id, space, parent, name, type, pos) "
+			"VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+			-1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, space_id, -1, SQLITE_STATIC);
+	if (parent)
+		sqlite3_bind_text(stmt, 3, parent, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 3);
+	sqlite3_bind_text(stmt, 4, name, -1, SQLITE_STATIC);
+	sqlite3_bind_int(stmt, 5, type);
+	sqlite3_bind_int(stmt, 6, pos);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE)
+		goto fail;
+
+	if (sqlite3_exec(DB, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+		goto fail;
+	return id;
+
+fail:
+	sqlite3_finalize(stmt);
+	sqlite3_exec(DB, "ROLLBACK", NULL, NULL, NULL);
 	free(id);
+	return NULL;
+}
+int DeleteSpaceChannel(const char* space_id, const char* channel_id) {
+	YampChannel* ch = CreateChannelObjectFromID(channel_id);
+
+	if (!space_id || !channel_id)
+		return 0;
+
+	sqlite3_stmt* stmt = NULL;
+	char* parent = NULL;
+	int type = 0, pos = 0;
+	int rc;
+
+	if (sqlite3_exec(DB, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+		return 0;
+
+	if (sqlite3_prepare_v2(DB,
+						   "SELECT parent, type, pos FROM channels "
+						   "WHERE id = ?1 AND space = ?2",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, channel_id, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, space_id, -1, SQLITE_STATIC);
+	if (sqlite3_step(stmt) != SQLITE_ROW)
+		goto fail;
+	if (sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
+		parent = strdup((const char*)sqlite3_column_text(stmt, 0));
+		if (!parent)
+			goto fail;
+	}
+	type = sqlite3_column_int(stmt, 1);
+	pos = sqlite3_column_int(stmt, 2);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+
+	if (type == YAMP_SPACE_CATEGORY) {
+		while (sqlite3_prepare_v2(DB, "SELECT id FROM channels WHERE parent=?",
+								  -1, &stmt, NULL) == SQLITE_ROW) {
+			char* child_id = sqlite3_column_text(stmt, 0);
+			DeleteSpaceChannel(space_id, child_id);
+		}
+		sqlite3_finalize(stmt);
+		stmt = NULL;
+	}
+
+	if (sqlite3_prepare_v2(DB,
+						   "DELETE FROM channels WHERE id = ?1 AND space = ?2",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, channel_id, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, space_id, -1, SQLITE_STATIC);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE || sqlite3_changes(DB) != 1)
+		goto fail;
+
+	if (sqlite3_prepare_v2(DB,
+						   "UPDATE channels SET pos = pos - 1 "
+						   "WHERE space = ?1 AND parent IS ?2 AND pos > ?3",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, space_id, -1, SQLITE_STATIC);
+	if (parent)
+		sqlite3_bind_text(stmt, 2, parent, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 2);
+	sqlite3_bind_int(stmt, 3, pos);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE)
+		goto fail;
+
+	if (!UnregisterUnifiedChannel(channel_id))
+		goto fail;
+
+	if (sqlite3_exec(DB, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+		goto fail;
+	free(parent);
+	YampUser** users;
+	int n = ListSpaceMembersObjectsFromID(space_id, &users);
+	for(int i = 0; i<n; i++){
+		PushChannelDeleted(users[i]->id,channel_id);
+	}
+	FreeChannelObject(ch);
+	return 1;
+
+fail:
+	FreeChannelObject(ch);
+	sqlite3_finalize(stmt);
+	sqlite3_exec(DB, "ROLLBACK", NULL, NULL, NULL);
+	free(parent);
+	return 0;
+}
+YampChannel* CreateSpaceChannelObjectFromID(const char* id) {
+
+	const char* sql =
+		"SELECT pos, name, type, parent, space FROM channels WHERE id = ?";
+	sqlite3_stmt* stmt = NULL;
+
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return NULL;
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+
+	if (sqlite3_step(stmt) != SQLITE_ROW) {
+		sqlite3_finalize(stmt);
+		return NULL;
+	}
+
+	YampChannel* ch = calloc(1, sizeof *ch);
+	if (!ch) {
+		sqlite3_finalize(stmt);
+		return NULL;
+	}
+
+	snprintf(ch->id, sizeof ch->id, "%s", id);
+	ch->pos = sqlite3_column_int(stmt, 0);
+	ch->type = sqlite3_column_int(stmt, 2);
+	ch->name = dup0((const char*)sqlite3_column_text(stmt, 1));
+	ch->parent =
+		dup0((const char*)sqlite3_column_text(stmt, 3)); // NULL if top-level
+	ch->space = dup0((const char*)sqlite3_column_text(stmt, 4));
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+
+	const char* csql =
+		"SELECT id FROM channels WHERE parent = ? ORDER BY pos ASC";
+	if (sqlite3_prepare_v2(DB, csql, -1, &stmt, NULL) != SQLITE_OK)
+		return ch; // no kids
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+
+	char** ids = NULL;
+	int n = 0, cap = 0;
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		const char* cid = (const char*)sqlite3_column_text(stmt, 0);
+		if (!cid)
+			continue;
+		if (n == cap) {
+			cap = cap ? cap * 2 : 8;
+			char** g = realloc(ids, cap * sizeof *g);
+			if (!g)
+				break;
+			ids = g;
+		}
+		ids[n] = strdup(cid);
+		if (ids[n])
+			n++;
+	}
+	sqlite3_finalize(stmt);
+
+	if (n > 0) {
+		ch->children = calloc(n, sizeof *ch->children);
+		if (ch->children) {
+			for (int i = 0; i < n; i++) {
+				YampChannel* child = CreateSpaceChannelObjectFromID(ids[i]);
+				if (child)
+					ch->children[ch->nchildren++] = child; // keeps pos order
+			}
+		}
+	}
+	for (int i = 0; i < n; i++)
+		free(ids[i]);
+	free(ids);
+
+	return ch;
+}
+
+YampChannel* CreateChannelObjectFromID(const char* id) {
+	uint64_t type = GetChannelTypeFromID(id);
+
+	switch (type) {
+	case YAMP_DM:
+		return CreateDMChannelObjectFromID(id);
+
+	case YAMP_GC:
+		return CreateGCChannelObjectFromID(id);
+	}
+	if (YAMP_IS_SPACE_TYPE(type)) {
+		return CreateSpaceChannelObjectFromID(id);
+	}
+	return NULL; // what are the types these days maan, jerks love to give fake
+				 // ids
+}
+void FreeChannelObject(YampChannel* ch) {
+	if (!ch) {
+		return;
+	}
+	free(ch->name);
+	free(ch->parent);
+	free(ch->icon);
+	free(ch->space);
+	free(ch->owner);
+	for (int i = 0; i < ch->npeople; i++) {
+		FreeUserObject(ch->people[i]);
+	}
+	free(ch->people);
+	for (int i = 0; i < ch->nchildren; i++) {
+		FreeChannelObject(ch->children[i]);
+	}
+	free(ch->children);
+	free(ch);
+}
+cJSON* CreateChannelJSON(YampChannel* channel) {
+	cJSON* chjson = cJSON_CreateObject();
+	// cJSON is meant to pass the NULLs as JSON nulls, so these should work for
+	// other types etc too expected behavior is to pass a null, not to skip the
+	// fields here anyway
+	cJSON_AddNullableStringToObject(chjson, "id", channel->id);
+	cJSON_AddNullableStringToObject(chjson, "name", channel->name);
+	cJSON_AddNumberToObject(chjson, "type", channel->type);
+	cJSON_AddNumberToObject(chjson, "position",
+							channel->pos); // pos is still sent, though the
+										   // servers are expected to pre-sort
+	cJSON_AddNullableStringToObject(chjson, "icon", channel->icon);
+	cJSON_AddNullableStringToObject(chjson, "parent", channel->parent);
+	cJSON_AddNullableStringToObject(chjson, "owner", channel->owner);
+	cJSON_AddNullableStringToObject(chjson, "space", channel->space);
+	if (channel->nchildren && channel->children) {
+		cJSON* children = cJSON_CreateArray();
+		for (int i = 0; i < channel->nchildren; i++) {
+			cJSON_AddItemToArray(children,
+								 CreateChannelJSON(channel->children[i]));
+		}
+		cJSON_AddItemToObject(chjson, "children", children);
+	}
+	if (channel->npeople && channel->people) {
+		cJSON* people = cJSON_CreateArray();
+		for (int i = 0; i < channel->npeople; i++) {
+			cJSON_AddItemToArray(people, CreateUserJSON(channel->people[i]));
+		}
+		cJSON_AddItemToObject(chjson, "members",
+							  people); // maybe fix this later
+	}
+	return chjson;
+}
+
+// generic for-all-types version
+cJSON* CreateChannelJSONFromID(const char* id) {
+	YampChannel* channel = CreateChannelObjectFromID(id);
+
+	if (!channel)
+		return NULL;
+
+	cJSON* json = CreateChannelJSON(channel);
+
+	FreeChannelObject(channel);
+
+	return json;
+}
+// ones here skip the db type lookup
+cJSON* CreateSpaceChannelJSONFromID(const char* id) {
+	if (!id) {
+		return NULL;
+	}
+	YampChannel* ch = CreateSpaceChannelObjectFromID(id);
+	if (!ch) {
+		return NULL;
+	}
+	cJSON* ret = CreateChannelJSON(ch);
+	FreeChannelObject(ch);
+	return ret;
+}
+
+int CreateChannelsListFromID(
+	const char* id, char* parent,
+	YampChannel*** output) { // Pointer of a YampChannel* heap array
+	const char* sql =
+		parent
+			? "SELECT id FROM channels WHERE space=? AND parent=? ORDER BY pos"
+			: "SELECT id FROM channels WHERE space=? AND parent IS NULL ORDER "
+			  "BY pos"; // root channels query
+	sqlite3_stmt* stmt;
+	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
+
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+	if (parent)
+		sqlite3_bind_text(stmt, 2, parent, -1, SQLITE_STATIC);
+	*output = NULL; // NULL it out for realloc
+	int nchannels = 0;
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		*output = realloc(*output, sizeof(YampChannel*) * (nchannels + 1));
+		(*output)[nchannels] =
+			CreateSpaceChannelObjectFromID(sqlite3_column_text(stmt, 0));
+		nchannels++;
+	}
+	sqlite3_finalize(stmt);
+	return nchannels > 0;
+}
+int CreateChannelsListJSONFromID(const char* id, char* parent, cJSON** output) {
+	const char* sql =
+		parent
+			? "SELECT id FROM channels WHERE space=? AND parent=? ORDER BY pos"
+			: "SELECT id FROM channels WHERE space=? AND parent IS NULL ORDER "
+			  "BY pos"; // root channels query
+	sqlite3_stmt* stmt;
+	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
+
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+	if (parent)
+		sqlite3_bind_text(stmt, 2, parent, -1, SQLITE_STATIC);
+	*output = cJSON_CreateArray(); // NULL it out for realloc
+	int nchannels = 0;
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		cJSON_AddItemToArray(*output, CreateSpaceChannelJSONFromID(
+										  sqlite3_column_text(stmt, 0)));
+		nchannels++;
+	}
+	sqlite3_finalize(stmt);
+	return nchannels > 0;
+}
+char* CreateGC(YampUser* creator, int ninitmember, YampUser** initmembers) {
+	char* id;
+	sqlite3_stmt* stmt = NULL;
+	int rc = SQLITE_ERROR;
+
+	if (sqlite3_exec(DB, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+		return NULL;
+
+	if (!RegisterUnifiedChannel_GenRetry(&id, 1)) {
+		goto fail;
+	}
+
+	// 2. the gc row
+	if (sqlite3_prepare_v2(DB, "INSERT INTO gc (id, owner) VALUES (?, ?)", -1,
+						   &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, creator->id, -1, SQLITE_STATIC);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE)
+		goto fail;
+
+	if (sqlite3_prepare_v2(
+			DB,
+			"INSERT INTO \"user-gc\" (\"user-id\", \"gc-id\") VALUES (?, ?)",
+			-1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	for (int i = 0; i <= ninitmember; i++) {
+		YampUser* usr = i == 0 ? creator : initmembers[i - 1];
+		if (i > 0 && strcmp(usr->id, creator->id) == 0)
+			continue;
+		sqlite3_reset(stmt);
+		sqlite3_clear_bindings(stmt);
+		sqlite3_bind_text(stmt, 1, usr->id, -1, SQLITE_STATIC);
+		sqlite3_bind_text(stmt, 2, id, -1, SQLITE_STATIC);
+		if (sqlite3_step(stmt) != SQLITE_DONE)
+			goto fail;
+	}
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+
+	if (sqlite3_exec(DB, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+		goto fail;
+	return id;
+
+fail:
+	sqlite3_finalize(stmt);
+	sqlite3_exec(DB, "ROLLBACK", NULL, NULL, NULL);
+	return NULL;
 }
 int UpdateGC(YampChannel* conv) {
 	if (!conv)
 		return 0;
 
-	const char* sql = "UPDATE \"gc\" SET \"name\" = ? WHERE \"id\" = ?";
+	const char* sql =
+		"UPDATE \"gc\" SET \"name\" = ?, \"icon\" = ? WHERE \"id\" = ?";
 	sqlite3_stmt* stmt;
 
 	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
 		return 0;
 
 	sqlite3_bind_text(stmt, 1, conv->name, -1, SQLITE_STATIC);
-	sqlite3_bind_text(stmt, 2, conv->id, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, conv->icon, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 3, conv->id, -1, SQLITE_STATIC);
 
 	int ok = sqlite3_step(stmt) == SQLITE_DONE;
 	sqlite3_finalize(stmt);
@@ -1574,6 +2044,19 @@ int IsGCOwner(char* uid, char* gcid) {
 	sqlite3_bind_text(stmt, 1, gcid, -1, SQLITE_STATIC);
 	if (sqlite3_step(stmt) == SQLITE_ROW &&
 		strcmp(uid, sqlite3_column_text(stmt, 0)) == 0) {
+		sqlite3_finalize(stmt);
+		return 1;
+	}
+	sqlite3_finalize(stmt);
+	return 0;
+}
+int SetGCOwner(char* gcid, char* uid) {
+	const char* sql = "UPDATE \"gc\" SET \"owner\" = ? WHERE \"id\" = ?";
+	sqlite3_stmt* stmt;
+	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
+	sqlite3_bind_text(stmt, 1, uid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, gcid, -1, SQLITE_STATIC);
+	if (sqlite3_step(stmt) == SQLITE_DONE) {
 		sqlite3_finalize(stmt);
 		return 1;
 	}
@@ -1659,6 +2142,19 @@ void FreeUserArray(YampUser** arr, int n) {
 	free(arr);
 }
 
+int GetGCMemberCount(char* gcid) {
+	const char* sql = "SELECT COUNT(*) FROM \"user-gc\" WHERE \"gc-id\"=?";
+	sqlite3_stmt* stmt;
+	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
+	sqlite3_bind_text(stmt, 1, gcid, -1, SQLITE_STATIC);
+	if (sqlite3_step(stmt) == SQLITE_ROW) {
+		int ret = sqlite3_column_int(stmt, 0);
+		sqlite3_finalize(stmt);
+		return ret;
+	}
+	sqlite3_finalize(stmt);
+	return -1;
+}
 int AddMemberToGC(char* uid, char* gcid) {
 	const char* sql =
 		"INSERT INTO \"user-gc\" (\"user-id\", \"gc-id\") VALUES (?, ?)";
@@ -1834,15 +2330,22 @@ int PushNewSpace(char* who, char* space_id) {
 	return PushEventToUser(who, "NewSpace", body);
 }
 
-int PushUpdatedChannelsList(char* who, char* space_id) {
-	cJSON* channellist = NULL;
-	if (!CreateChannelsListFromName(space_id, &channellist))
-		return 0;
-
+int PushNewChannel(char* user_id, YampChannel* ch) {
+	cJSON* channel = CreateChannelJSON(ch);
 	cJSON* body = cJSON_CreateObject();
-	cJSON_AddItemToObject(body, "channels", channellist);
-	cJSON_AddStringToObject(body, "space", space_id);
-	return PushEventToUser(who, "UpdatedChannels", body);
+	cJSON_AddItemToObject(body, "channel", channel);
+	return PushEventToUser(user_id, "NewChannel", body);
+}
+int PushChannelUpdated(char* user_id, YampChannel* ch) {
+	cJSON* channel = CreateChannelJSON(ch);
+	cJSON* body = cJSON_CreateObject();
+	cJSON_AddItemToObject(body, "channel", channel);
+	return PushEventToUser(user_id, "ChannelUpdated", body);
+}
+int PushChannelDeleted(char* user_id, char* ch) {
+	cJSON* body = cJSON_CreateObject();
+	cJSON_AddStringToObject(body, "channel", ch);
+	return PushEventToUser(user_id, "ChannelDeleted", body);
 }
 
 int PushNewFriend(char* who, char* user_id) {
@@ -1852,9 +2355,53 @@ int PushNewFriend(char* who, char* user_id) {
 	return PushEventToUser(who, "NewFriend", body);
 }
 
-int PushNewConversation(char* userid, YampChannel* conv) {
-	cJSON* body = CreateConvObject(conv);
-	return PushEventToUser(userid, "NewConversation", body);
+int PushMemberLeft(char* userid, char* member_id, char* conv) {
+	cJSON* body = cJSON_CreateObject();
+	cJSON_AddStringToObject(body, "channel_id", (conv));
+	cJSON* usr;
+	int ok = CreateUserJSONFromID(member_id, &usr);
+	if (!ok) {
+		cJSON_Delete(body);
+		return 0;
+	}
+	cJSON_AddItemToObject(body, "member", usr);
+	return PushEventToUser(userid, "MemberLeft", body);
+}
+int PushMemberJoined(char* userid, char* member_id, char* conv) {
+	cJSON* body = cJSON_CreateObject();
+	cJSON_AddStringToObject(body, "channel_id", (conv));
+	cJSON* usr;
+	int ok = CreateUserJSONFromID(member_id, &usr);
+	if (!ok) {
+		cJSON_Delete(body);
+		return 0;
+	}
+	cJSON_AddItemToObject(body, "member", usr);
+	return PushEventToUser(userid, "MemberJoined", body);
+}
+int PushSpaceMemberLeft(char* userid, char* member_id, char* space) {
+	cJSON* body = cJSON_CreateObject();
+	cJSON_AddStringToObject(body, "space_id", space);
+	cJSON* usr;
+	int ok = CreateUserJSONFromID(member_id, &usr);
+	if (!ok) {
+		cJSON_Delete(body);
+		return 0;
+	}
+	cJSON_AddItemToObject(body, "member", usr);
+	return PushEventToUser(userid, "SpaceMemberLeft", body);
+}
+int PushSpaceMemberJoined(char* userid, char* member_id, char* space) {
+	cJSON* body = cJSON_CreateObject();
+	cJSON_AddStringToObject(body, "space_id", space);
+	cJSON* usr;
+	int ok = CreateUserJSONFromID(member_id, &usr);
+	if (!ok) {
+		cJSON_Delete(body);
+		return 0;
+	}
+	cJSON_AddItemToObject(body, "member", usr);
+	return PushEventToUser(userid, "SpaceMemberLeft", body);
 }
 
 int PushProfileUpdate(char* toID, char* fromID) {

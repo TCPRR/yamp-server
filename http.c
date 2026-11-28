@@ -520,7 +520,7 @@ int Setup_Submit(struct mg_connection* conn, void* cbdata) {
 			"gc_member_limit = %ld\n",
 			hostname, url, cdn_root, m * 1024 * 1024, gc);
 	if (have_tls)
-		fprintf(f, "fullchain_path = \"%s\"\nprivkey_path = \"%s\"\n",
+		fprintf(f, "[tls]\nfullchain_path = \"%s\"\nprivkey_path = \"%s\"\n",
 				full_chain, priv_key);
 	if (fclose(f) != 0 || rename(tmp, CONFIG_PATH"/config.toml") != 0) {
 		unlink(tmp);

@@ -87,9 +87,13 @@ typedef struct YampChannel {
 	int type;
 	char id[16+1+16+1];
 	char* name;
-	struct YampChannel* children;
+	char* icon; // Only used for GCs
+	char* owner; // Only used for GCs and threads
+	char* space; // Only used for channels and threads
+	struct YampChannel** children;
 	int nchildren;
 	int pos;
+	char last_msg[16+1];
 	char* parent;
 	int npeople;
 	YampUser** people;

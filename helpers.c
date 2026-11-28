@@ -8,62 +8,6 @@
 #include "globals.h"
 #include "handlers.h"
 
-// Uses the derivative ID system to tell the type via the channel ID
-uint64_t GuessChannelType(char* id){
-	if(*id == '&'){
-		return YAMP_GC;
-	}
-	if(strchr(id,'|')){
-		return YAMP_DM;
-	}
-	return YAMP_SPACE_TEXT; // Some sort of space channel, default to text channels
-}
-
-int YAMPProcessWhere(char* where, char* curUserID, chat* out) {
-	chat retval = {0};
-	if (*where == '&') {
-		// Group chat
-		retval.GC_ID = strdup(where + 1);
-		retval.OtherGuy = NULL;
-		retval.type = YAMP_GC;
-		retval.where = strdup(where);
-		*out = retval;
-		return TRUE;
-	} else {
-		// Could be a damn DM?
-		char* firstUsr = strdup(where);
-		char* minus = strchr(firstUsr, '|');
-		if (!minus) {
-			// This means it's a space channel!
-			free(firstUsr);
-			retval.GuildName = NULL; // long deprecated sorry
-			retval.ChannelName = strdup(where);
-			retval.OtherGuy = NULL;
-			retval.type = YAMP_SPACE_TEXT;
-			retval.where = strdup(where);
-			*out = retval;
-			return TRUE;
-		}
-		*minus = '\0';
-		retval.ChannelName = NULL;
-		retval.type = YAMP_DM;
-		retval.where = strdup(where);
-		if(curUserID){
-		if (strcmp(firstUsr, curUserID) == 0) {
-			retval.OtherGuy = minus + 1;
-		} else if (strcmp(minus + 1, curUserID) == 0) {
-			retval.OtherGuy = firstUsr;
-		} else {
-			return FALSE; // who the FUCK are you
-		}
-		}
-		retval.GuildName = NULL;
-		*out = retval;
-		return TRUE;
-	}
-}
-
-
 // fuck glib embrace this shit
 void FreeStrList(char** arr, int cnt){
 	for(int i = 0; i<cnt; i++){
@@ -72,6 +16,13 @@ void FreeStrList(char** arr, int cnt){
 	free(arr);
 }
 
+cJSON* cJSON_AddNullableStringToObject(cJSON* obj, char* key, char* str){
+	if(str){
+		return cJSON_AddStringToObject(obj, key, str);
+	} else {
+		return cJSON_AddNullToObject(obj, key);
+	}
+}
 
 uint64_t hmap_username_hash(const void* item, uint64_t seed0, uint64_t seed1) {
 	return hashmap_sip(((YampUser*)item)->username, strlen(((YampUser*)item)->username),
@@ -113,10 +64,14 @@ YampUser* FindUserByFD(int fd) {
 }
 
 char* MakeDMChannel(const char* a, const char* b) {
-	if (strcmp(a, b) < 0)
-		return g_strdup_printf("%s|%s", a, b);
-	else
-		return g_strdup_printf("%s|%s", b, a);
+	char* ret = malloc(strlen(a)+strlen(b)+2);
+	if (strcmp(a, b) < 0) {
+		sprintf(ret,"%s|%s", a, b);
+		return ret;
+	} else {
+		sprintf(ret,"%s|%s", b, a);
+		return ret;
+	}
 }
 
 void sha256_hex(const char* input, char* output_hex) {
@@ -132,189 +87,104 @@ void sha256_hex(const char* input, char* output_hex) {
 
 
 
-char* dup0(const char* s) { return strdup(s ? (const char*)s : ""); }
+char* dup0(const char* s) { return s ? strdup(s) : NULL; }
 
-void FreeYampChannel(YampChannel* ch) {
-	if (!ch)
+
+static int IDInList(char** list, int n, const char* id) {
+	for (int i = 0; i < n; i++)
+		if (strcmp(list[i], id) == 0)
+			return 1;
+	return 0;
+}
+
+static void AddUniqueID(char*** list, int* n, const char* id) {
+	if (!id || IDInList(*list, *n, id))
 		return;
-	YampUser** people = (YampUser**)(ch + 1);
-	for (int i = 0; i < ch->npeople; i++)
-		FreeUserObject(people[i]);
-	free(ch->name);
-	free(ch->parent);
-	free(ch);
+	char** tmp = realloc(*list, (*n + 1) * sizeof(char*));
+	if (!tmp)
+		return;
+	*list = tmp;
+	(*list)[*n] = strdup(id);
+	(*n)++;
 }
 
-static YampChannel* SpaceChannelFromRow(sqlite3_stmt* st) {
-	YampChannel* ch = calloc(1, sizeof *ch);
-	if (!ch)
-		return NULL;
-
-	const char* name = (const char*)sqlite3_column_text(st, 1);
-	const char* parent = (const char*)sqlite3_column_text(st, 3);
-	const char* cid = (const char*)sqlite3_column_text(st, 4);
-	const char* space = (const char*)sqlite3_column_text(st, 5);
-
-	ch->type = YAMP_SPACE_TEXT;
-	ch->pos = sqlite3_column_int(st, 0);
-	ch->type = sqlite3_column_int(st, 2);
-	ch->name = dup0(name);
-	snprintf(ch->parent, sizeof ch->parent, "%s", parent ? parent : "");
-	snprintf(ch->id, sizeof ch->id, "%s", cid ? cid : "");
-
-	if (!ch->name) {
-		FreeYampChannel(ch);
-		return NULL;
-	}
-	return ch;
+void FreeIDList(char** list, int n) {
+	for (int i = 0; i < n; i++)
+		free(list[i]);
+	free(list);
 }
 
-static YampChannel* GetSpaceChannelFromID(const char* id) {
-	const char* sql = "SELECT pos, name, type, parent, id, space "
-					  "FROM channels WHERE id = ?";
-	sqlite3_stmt* st;
-	if (sqlite3_prepare_v2(DB, sql, -1, &st, NULL) != SQLITE_OK)
-		return NULL;
-	sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
-
-	YampChannel* ch = NULL;
-	if (sqlite3_step(st) == SQLITE_ROW)
-		ch = SpaceChannelFromRow(st);
-	sqlite3_finalize(st);
-	return ch;
-}
-
-static cJSON* CreateSpaceChannelObject(const YampChannel* ch) {
-	cJSON* item = cJSON_CreateObject();
-	if (!item)
-		return NULL;
-	cJSON_AddNumberToObject(item, "position", ch->pos);
-	cJSON_AddStringToObject(item, "name", ch->name ? ch->name : "");
-	cJSON_AddStringToObject(item, "id", ch->id);
-	cJSON_AddNumberToObject(item, "type", ch->type);
-	if (ch->parent)
-		cJSON_AddStringToObject(item, "parent", ch->parent);
-	else
-		cJSON_AddNullToObject(item, "parent");
-	cJSON_AddItemToObject(item, "children", cJSON_CreateArray());
-	return item;
-}
-
-YampChannel* GetDMFromAddress(const char* addr) {
-	const char* bar = strchr(addr, '|');
-	if (!bar || (size_t)(bar - addr) != 16 || strlen(bar + 1) != 16)
-		return NULL;
-
-	char a[17], b[17];
-	memcpy(a, addr, 16);
-	a[16] = '\0';
-	memcpy(b, bar + 1, 16);
-	b[16] = '\0';
-
-	if (!HasDMs(a, b))
-		return NULL;
-
-	YampChannel* conv = calloc(1, sizeof *conv + 2 * sizeof(YampUser));
-	if (!conv)
-		return NULL;
-	YampUser** people = (YampUser**)(conv + 1);
-
-	conv->type = YAMP_DM;
-	if (!CreateUserObjectFromID(a, &people[0])) {
-		free(conv);
-		return NULL;
+char** CollectRelatedUserIDs(const char* selfid, int includeSelf, int* count) {
+	char** list = NULL;
+	*count = 0;
+	if (includeSelf && selfid) {
+		AddUniqueID(&list, count, selfid);
 	}
-	conv->npeople = 1;
-	if (!CreateUserObjectFromID(b, &people[1])) {
-		FreeYampChannel(conv);
-		return NULL;
-	}
-	conv->npeople = 2;
-	return conv;
-}
 
-YampChannel* GetGCFromID(const char* gid) {
-	sqlite3_stmt* st = NULL;
-	YampChannel* conv = NULL;
-	char* name = NULL;
-
-	if (sqlite3_prepare_v2(DB, "SELECT \"name\" FROM \"gc\" WHERE \"id\" = ?",
-						   -1, &st, NULL) != SQLITE_OK)
-		return NULL;
-	sqlite3_bind_text(st, 1, gid, -1, SQLITE_STATIC);
-	if (sqlite3_step(st) != SQLITE_ROW) {
-		sqlite3_finalize(st);
-		return NULL;
-	}
-	const char* n = (const char*)sqlite3_column_text(st, 0);
-	if (n)
-		name = strdup(n);
-	sqlite3_finalize(st);
-	st = NULL;
-
-	size_t cap = 8;
-	conv = calloc(1, sizeof *conv + cap * sizeof(YampUser));
-	if (!conv) {
-		free(name);
-		return NULL;
-	}
-	conv->type = YAMP_GC;
-	conv->name = name;
-	snprintf(conv->id, sizeof conv->id, "%s", gid);
-
-	if (sqlite3_prepare_v2(
-			DB, "SELECT \"user-id\" FROM \"user-gc\" WHERE \"gc-id\" = ?", -1,
-			&st, NULL) != SQLITE_OK) {
-		FreeYampChannel(conv);
-		return NULL;
-	}
-	sqlite3_bind_text(st, 1, gid, -1, SQLITE_STATIC);
-
-	int n_people = 0, rc;
-	while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-		const char* uid = (const char*)sqlite3_column_text(st, 0);
-		if (!uid)
+	cJSON* spaces = NULL;
+	CreateSpacesListFromID(selfid, &spaces);
+	for (int i = 0; i < cJSON_GetArraySize(spaces); i++) {
+		cJSON* idj = cJSON_GetObjectItem(cJSON_GetArrayItem(spaces, i), "id");
+		if (!cJSON_IsString(idj))
 			continue;
-		if ((size_t)n_people == cap) {
-			cap *= 2;
-			YampChannel* grown =
-				realloc(conv, sizeof *conv + cap * sizeof(YampUser));
-			if (!grown) {
-				sqlite3_finalize(st);
-				FreeYampChannel(conv);
-				return NULL;
-			}
-			conv = grown;
+		cJSON* members = ListSpaceMembersJSONFromID(idj->valuestring);
+		for (int j = 0; j < cJSON_GetArraySize(members); j++) {
+			cJSON* mid =
+				cJSON_GetObjectItem(cJSON_GetArrayItem(members, j), "id");
+			if (cJSON_IsString(mid))
+				AddUniqueID(&list, count, mid->valuestring);
 		}
-		YampUser** people = (YampUser**)(conv + 1);
-		if (CreateUserObjectFromID(uid, &people[n_people])) {
-			n_people++;
-			conv->npeople = n_people;
-		}
+		cJSON_Delete(members);
 	}
-	sqlite3_finalize(st);
-	if (rc != SQLITE_DONE) {
-		FreeYampChannel(conv);
-		return NULL;
+	cJSON_Delete(spaces);
+
+	cJSON* friends = CreateFriendsListJSONFromUserID(selfid);
+	for (int i = 0; i < cJSON_GetArraySize(friends); i++) {
+		cJSON* fid = cJSON_GetObjectItem(cJSON_GetArrayItem(friends, i), "id");
+		if (cJSON_IsString(fid))
+			AddUniqueID(&list, count, fid->valuestring);
 	}
-	return conv;
+	cJSON_Delete(friends);
+	return list;
 }
 
-/*******************************************************************************
- * Resolves a channel id to a YampChannel, based on the standard descriptors
- *   "&<gcid>"        -> group chat
- *   "<uidA>|<uidB>"  -> DM
- *   anything else    -> space channel (channels.id)
- *
- * Returns a heap object
- * NOTE: does no authorization, check with the functions of the type
- *******************************************************************************/
-YampChannel* GetChannelFromID(const char* id) {
-	if (!id || !*id)
-		return NULL;
-	if (id[0] == '&')
-		return GetGCFromID(id + 1);
-	if (strchr(id, '|'))
-		return GetDMFromAddress(id);
-	return GetSpaceChannelFromID(id);
+static void AddMemberIDsFromJSON(char*** list, int* n, cJSON* members) {
+	for (int i = 0; i < cJSON_GetArraySize(members); i++) {
+		cJSON* mid = cJSON_GetObjectItem(cJSON_GetArrayItem(members, i), "id");
+		if (cJSON_IsString(mid))
+			AddUniqueID(list, n, mid->valuestring);
+	}
+}
+
+char** CollectChannelMemberIDs(const char* channel, int chtype,
+									  int* count) {
+	char** list = NULL;
+	*count = 0;
+	if (YAMP_IS_SPACE_TYPE(chtype)) {
+		char* space_id = GetSpaceFromChannelID(channel);
+		if (!space_id)
+			return NULL;
+		YampUser** users;
+		int n = ListSpaceMembersObjectsFromID(space_id,&users);
+		for(int i = 0; i<n; i++){
+			AddUniqueID(&list, count, users[i]->id);
+		}
+		free(space_id);
+		FreeUserArray(users, n);
+	} else if (chtype == YAMP_GC) {
+		YampUser** users;
+		int n = ListGCMembersObjectsFromID(channel,&users);
+		for(int i = 0; i<n; i++){
+			AddUniqueID(&list, count, users[i]->id);
+		}
+		FreeUserArray(users, n);
+	} else if (chtype == YAMP_DM) {
+		YampChannel* ch = CreateChannelObjectFromID(channel);
+		if (ch) {
+			AddUniqueID(&list, count, ch->people[0]->id);
+			AddUniqueID(&list, count, ch->people[1]->id);
+			FreeChannelObject(ch);
+		}
+	}
+	return list;
 }

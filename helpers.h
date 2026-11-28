@@ -1,7 +1,8 @@
 #pragma once
 #include "glib.h"
 #include "types.h"
-gboolean YAMPProcessWhere(char *where, char *curUsername, chat *out);
+#include <cjson/cJSON.h>
+cJSON* cJSON_AddNullableStringToObject(cJSON* obj, char* key, char* str);
 uint64_t hmap_username_hash(const void *item, uint64_t seed0, uint64_t seed1);
 int hmap_username_compare(const void *a, const void *b, void *udata);
 void hmap_username_free(void *item);
@@ -14,10 +15,12 @@ void sha256_hex(const char *input, char *output_hex);
 
 char* dup0(const char* s);
 
+char* MakeDMChannel(const char* a, const char* b);
 UserSession* FindSessionByFD(int fd);
 YampUser* FindUserByFD(int fd);
 void hmap_session_free(void* item);
-void FreeYampChannel(YampChannel* ch);
+char** CollectRelatedUserIDs(const char* selfid, int includeSelf, int* count);
 void FreeStrList(char** arr, int cnt);
-
-uint64_t GuessChannelType(char* id);
+char** CollectChannelMemberIDs(const char* channel, int chtype,
+									  int* count);
+void FreeIDList(char** list, int n);

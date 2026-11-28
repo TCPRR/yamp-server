@@ -34,7 +34,7 @@ int LoadConfig() {
 
     toml_table_t *tls = toml_table_in(root, "tls");
     if (tls) {
-        config.fullchain_path = config_get_str_val(tls, "chainfile_path");
+        config.fullchain_path = config_get_str_val(tls, "fullchain_path");
         config.privkey_path = config_get_str_val(tls, "privkey_path");
     }
 

@@ -33,6 +33,7 @@ static const ErrorData errors[] = {
 	{14, "Already in this space"},
 	{15, "The group chat is full!"},
 	{16, "Malformed envelope"},
+	{17, "Cannot leave the group as the owner"},
 };
 
 static const char* ErrorMessage(int code) {
@@ -51,64 +52,6 @@ void InsertError(cJSON* resp, int error) {
 	cJSON_AddStringToObject(err, "message", ErrorMessage(error));
 	cJSON_AddItemToObject(resp, "error", err);
 }
-static int IDInList(char** list, int n, const char* id) {
-	for (int i = 0; i < n; i++)
-		if (strcmp(list[i], id) == 0)
-			return 1;
-	return 0;
-}
-
-static void AddUniqueID(char*** list, int* n, const char* id) {
-	if (!id || IDInList(*list, *n, id))
-		return;
-	char** tmp = realloc(*list, (*n + 1) * sizeof(char*));
-	if (!tmp)
-		return;
-	*list = tmp;
-	(*list)[*n] = strdup(id);
-	(*n)++;
-}
-
-static void FreeIDList(char** list, int n) {
-	for (int i = 0; i < n; i++)
-		free(list[i]);
-	free(list);
-}
-
-char** CollectRelatedUserIDs(const char* selfid, int includeSelf, int* count) {
-	char** list = NULL;
-	*count = 0;
-	if (includeSelf && selfid) {
-		AddUniqueID(&list, count, selfid);
-	}
-
-	cJSON* spaces = NULL;
-	CreateSpacesListFromID(selfid, &spaces);
-	for (int i = 0; i < cJSON_GetArraySize(spaces); i++) {
-		cJSON* idj = cJSON_GetObjectItem(cJSON_GetArrayItem(spaces, i), "id");
-		if (!cJSON_IsString(idj))
-			continue;
-		cJSON* members = ListSpaceMembersJSONFromID(idj->valuestring);
-		for (int j = 0; j < cJSON_GetArraySize(members); j++) {
-			cJSON* mid =
-				cJSON_GetObjectItem(cJSON_GetArrayItem(members, j), "id");
-			if (cJSON_IsString(mid))
-				AddUniqueID(&list, count, mid->valuestring);
-		}
-		cJSON_Delete(members);
-	}
-	cJSON_Delete(spaces);
-
-	cJSON* friends = NULL;
-	CreateFriendsListFromUserID(selfid, &friends);
-	for (int i = 0; i < cJSON_GetArraySize(friends); i++) {
-		cJSON* fid = cJSON_GetObjectItem(cJSON_GetArrayItem(friends, i), "id");
-		if (cJSON_IsString(fid))
-			AddUniqueID(&list, count, fid->valuestring);
-	}
-	cJSON_Delete(friends);
-	return list;
-}
 
 #define HISTORY_DEFAULT_LIMIT 50
 #define HISTORY_MAX_LIMIT 100
@@ -118,6 +61,58 @@ static YampUser* UserFromCon(const Connection* con) {
 	search.con = *con;
 	return ((UserSession*)hashmap_get(UserSessionsByFD, &search))->user;
 }
+typedef void(EndpointHandlerCB)(cJSON* PayloadParsed, cJSON* responsepayload,
+								cJSON* responsebuild);
+typedef struct {
+	char endpoint[64];
+	EndpointHandlerCB* cb;
+} EndpointHandler;
+EndpointHandler* endpoints = NULL;
+int nendpoints = 0;
+void RegisterEndpoint(EndpointHandler* handler) {
+	endpoints = realloc(endpoints, (nendpoints + 1) * sizeof(EndpointHandler));
+	endpoints[nendpoints] = *handler;
+	nendpoints++;
+}
+EndpointHandlerCB* GetEndpointHandler(char* endpoint) {
+	for (int i = 0; i < nendpoints; i++) {
+		if (strcmp(endpoints[i].endpoint, endpoint) == 0) {
+			return endpoints[i].cb;
+		}
+	}
+	return NULL;
+}
+#define RL_COST 1000
+#define RL_DRAIN_PER_SEC 2000
+#define RL_MAX 30000
+
+static int64_t NowMs(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+
+static int RateLimited(Connection* con) {
+	int64_t now = NowMs();
+	if (!con->ratelimited) {
+		con->ratelimited = now;
+	}
+	int64_t elapsed = now - con->LastEndpoint;
+	con->LastEndpoint = now;
+
+	int64_t level = con->ratelimited - elapsed * RL_DRAIN_PER_SEC / 1000;
+	if (level < 0)
+		level = 0;
+
+	level += RL_COST;
+	if (level > RL_MAX + RL_COST)
+		level = RL_MAX + RL_COST;
+
+	con->ratelimited = (int32_t)level;
+	return level > RL_MAX;
+}
+
 int ProcessRequest(char* payload, char** response, int sockid,
 				   Connection* con) {
 	cJSON* WireParsed = cJSON_Parse(payload);
@@ -133,23 +128,20 @@ int ProcessRequest(char* payload, char** response, int sockid,
 	}
 	cJSON* responsebuild = cJSON_CreateObject();
 	cJSON* responsepayload = cJSON_CreateObject();
-	if (time(NULL) - con->LastEndpoint < 1) {
-		con->ratelimited++;
-	} else {
-		con->LastEndpoint = time(NULL);
-	}
-	time_t now = time(NULL);
-	int elapsed = (int)difftime(now, con->LastEndpoint);
-	con->ratelimited = MAX(0, con->ratelimited - elapsed * 3);
-	con->LastEndpoint = now;
 
-	if (con->ratelimited > 30) {
+	if (RateLimited(con)) {
 		InsertError(responsebuild, 5);
 		goto finishresp;
 	}
-	con->ratelimited--;
 	char* type = cJSON_GetStringValue(cJSON_GetObjectItem(WireParsed, "type"));
 	if (!type) {
+		// minimal response
+		cJSON_AddStringToObject(responsebuild, "type", "response");
+		cJSON* reqid = cJSON_GetObjectItem(WireParsed, "reqid");
+		if (reqid) {
+			cJSON_AddItemToObject(responsebuild, "reqid",
+								  cJSON_Duplicate(reqid, cJSON_True));
+		}
 		InsertError(responsebuild, 3);
 		goto finishresp;
 	}
@@ -261,52 +253,7 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				cJSON* spaces;
 				CreateSpacesListFromID(newUser->id, &spaces);
 				cJSON_AddItemToObject(responsepayload, "spaces", spaces);
-				for (int i = 0; i < cJSON_GetArraySize(spaces); i++) {
-					cJSON* space = cJSON_GetArrayItem(spaces, i);
-					char* spaceid =
-						cJSON_GetObjectItem(space, "id")->valuestring;
-					cJSON* out;
-					int outputlen;
-					out = ListSpaceMembersJSONFromID(spaceid);
-					for (int j = 0; j < cJSON_GetArraySize(out); j++) {
-						cJSON* user = cJSON_GetArrayItem(out, j);
-						int didntMatch = 1;
-						for (int k = 0; k < nusrlist; k++) {
-							if (strcmp(cJSON_GetObjectItem(user, "id")
-										   ->valuestring,
-									   usrlist[k]) == 0) {
-								didntMatch = 0;
-							}
-						}
-						if (didntMatch) {
-
-							usrlist = realloc(usrlist,
-											  (nusrlist + 1) * sizeof(char*));
-							usrlist[nusrlist] =
-								cJSON_GetObjectItem(user, "id")->valuestring;
-							nusrlist++;
-						}
-					}
-				}
-				cJSON* friends;
-				CreateFriendsListFromUserID(newUser->id, &friends);
-				for (int i = 0; i < cJSON_GetArraySize(friends); i++) {
-					cJSON* friend = cJSON_GetArrayItem(friends, i);
-					char* name = cJSON_GetObjectItem(friend, "id")->valuestring;
-					int didntMatch = 1;
-					for (int k = 0; k < nusrlist; k++) {
-						if (strcmp(name, usrlist[k]) == 0) {
-							didntMatch = 0;
-						}
-					}
-					if (didntMatch) {
-
-						usrlist =
-							realloc(usrlist, (nusrlist + 1) * sizeof(char*));
-						usrlist[nusrlist] = name;
-						nusrlist++;
-					}
-				}
+				usrlist = CollectRelatedUserIDs(newUser->id, 1, &nusrlist);
 				for (int i = 0; i < nusrlist; i++) {
 					PushStatusUpdate(usrlist[i], newUser->id, newUser->status);
 				}
@@ -331,6 +278,12 @@ int ProcessRequest(char* payload, char** response, int sockid,
 					free(fql[i].id);
 				}
 				free(fql);
+				cJSON_AddNumberToObject(responsepayload, "max_gc_members",
+										config.gc_member_limit);
+				// yes, this field is in bytes
+				cJSON_AddNumberToObject(responsepayload, "max_upload_size",
+										config.maxupload);
+				cJSON* friends = CreateFriendsListJSONFromUserID(newUser->id);
 				if (friends) {
 					cJSON_AddItemToObject(responsepayload, "friends", friends);
 				}
@@ -454,7 +407,6 @@ int ProcessRequest(char* payload, char** response, int sockid,
 
 			con->LastRegistration = time(NULL);
 		} else if (strcmp(endpoint, "ListFriends") == 0) {
-
 			UserSession search;
 			search.con = *con;
 			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
@@ -464,11 +416,10 @@ int ProcessRequest(char* payload, char** response, int sockid,
 			}
 			YampUser* usr = usrses->user;
 
-			cJSON* tmp;
 			if (usr->username) {
-				if (CreateFriendsListFromUserID(usr->id, &tmp)) {
+				cJSON* tmp = CreateFriendsListJSONFromUserID(usr->id);
+				if (tmp)
 					cJSON_AddItemToObject(responsepayload, "friends", tmp);
-				}
 			}
 		} else if (strcmp(endpoint, "ListConversations") == 0) {
 			UserSession search;
@@ -501,11 +452,31 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				InsertError(responsebuild, 3);
 				goto finishresp;
 			}
+			if (strcmp(recipient, usr->id) == 0) {
+				InsertError(responsebuild, 9);
+				goto finishresp;
+			}
+
+			YampUser* target = NULL;
+			if (!CreateUserObjectFromID(recipient, &target)) {
+				InsertError(responsebuild, 10);
+				goto finishresp;
+			}
+			FreeUserObject(target);
+
 			if (!HasDMs(usr->id, recipient)) {
-				CreateDM(usr->id, recipient);
-				YampChannel* ch = BuildDMConv(usr->id, recipient);
-				PushNewConversation(usr->id, ch);
-				PushNewConversation(recipient, ch);
+				char* id = CreateDM(usr->id, recipient);
+				if (!id) {
+					InsertError(responsebuild, 4);
+					goto finishresp;
+				}
+				YampChannel* ch = CreateChannelObjectFromID(id);
+				free(id);
+				if (ch) {
+					PushNewChannel(usr->id, ch);
+					PushNewChannel(recipient, ch);
+					FreeChannelObject(ch);
+				}
 			}
 			InsertError(responsebuild, 0);
 		} else if (strcmp(endpoint, "CreateGC") == 0) {
@@ -535,13 +506,21 @@ int ProcessRequest(char* payload, char** response, int sockid,
 					validusers++;
 				}
 			}
-			CreateGC(usr, validusers, parsed_initmem);
-			FreeUserArray(parsed_initmem, validusers);
-			for (int i = 0; i < validusers; i++) {
-				// PushNewConversation(parsed_initmem[0].id, YampChannel conv)
+			if (validusers - 1 > config.gc_member_limit) {
+				FreeUserArray(parsed_initmem, validusers);
+				InsertError(responsebuild, 15);
+				goto finishresp;
 			}
+			char* id = CreateGC(usr, validusers, parsed_initmem);
+			YampChannel* gc = CreateChannelObjectFromID(id);
+			for (int i = 0; i < validusers; i++) {
+				PushNewChannel(parsed_initmem[i]->id, gc);
+			}
+			PushNewChannel(usr->id, gc);
+			FreeUserArray(parsed_initmem, validusers);
+			FreeChannelObject(gc);
 			InsertError(responsebuild, 0);
-		} else if (strcmp(endpoint, "UpdateGC") == 0) {
+		} else if (strcmp(endpoint, "GC_Edit") == 0) {
 			UserSession search;
 			search.con = *con;
 			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
@@ -550,28 +529,52 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				goto finishresp;
 			}
 			YampUser* usr = usrses->user;
-			char* new_name = cJSON_GetStringValue(
-				cJSON_GetObjectItem(PayloadParsed, "name"));
+			cJSON* new_name_j = cJSON_GetObjectItem(PayloadParsed, "name");
+			cJSON* new_icon_j = cJSON_GetObjectItem(PayloadParsed, "icon");
+			char* new_name = cJSON_GetStringValue(new_name_j);
+			char* new_icon = cJSON_GetStringValue(new_icon_j);
 			char* gcid =
 				cJSON_GetStringValue(cJSON_GetObjectItem(PayloadParsed, "gc"));
-			if (!new_name) {
-				InsertError(responsebuild, 3);
-				goto finishresp;
-			}
 			if (!gcid) {
 				InsertError(responsebuild, 3);
 				goto finishresp;
 			}
-			YampChannel gc;
-			snprintf(gc.id, 17, "%s", gcid);
-			gc.name = new_name;
+			YampChannel* gc;
+			gc = CreateChannelObjectFromID(gcid);
+			if (!gc || gc->type != YAMP_GC) {
+				InsertError(
+					responsebuild,
+					2); // Return forbidden so they cannot probe if GCs exist
+				goto finishresp;
+			}
+			if (new_name_j) {
+				if (cJSON_IsNull(new_name_j)) {
+					gc->name = NULL;
+				} else {
+					gc->name = dup0(new_name);
+				}
+			}
+			if (new_icon_j) {
+				if (cJSON_IsNull(new_icon_j)) {
+					gc->icon = NULL;
+				} else {
+					gc->icon = dup0(new_icon);
+				}
+			}
 			if (IsInGC(usr->id, gcid)) {
-				UpdateGC(&gc);
+				UpdateGC(gc);
+				YampUser** members;
+				int n = ListGCMembersObjectsFromID(gcid, &members);
+				for (int i = 0; i < n; i++) {
+					PushChannelUpdated(members[i]->id, gc);
+				}
+				FreeUserArray(members, n);
 				InsertError(responsebuild, 0);
 			} else {
 				InsertError(responsebuild, 2);
 			}
-		} else if (strcmp(endpoint, "AddMemberToGC") == 0) {
+			FreeChannelObject(gc);
+		} else if (strcmp(endpoint, "GC_AddMember") == 0) {
 			UserSession search;
 			search.con = *con;
 			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
@@ -592,15 +595,102 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				InsertError(responsebuild, 3);
 				goto finishresp;
 			}
-			if (IsInGC(usr->id, gcid)) {
+
+			// validate that the GC even exists
+			int type = GetChannelTypeFromID(gcid);
+			if (type != YAMP_GC) { // type is -1 on missing, so this validates
+								   // that the GC exists too
+				InsertError(
+					responsebuild,
+					2); // Return forbidden so they cannot probe if GCs exist
+				goto finishresp;
+			}
+			if (GetGCMemberCount(gcid) >= config.gc_member_limit) {
+				InsertError(responsebuild, 15);
+				goto finishresp;
+			}
+			if (IsInGC(usr->id, gcid) && !IsInGC(userid, gcid)) {
 				AddMemberToGC(userid, gcid);
-				// TODO get the fucking gc and push it
-				// PushNewConversation(userid, );
+				YampChannel* ch = CreateChannelObjectFromID(gcid);
+				YampUser** members;
+				int n = ListGCMembersObjectsFromID(gcid, &members);
+				PushNewChannel(userid, ch);
+				for (int i = 0; i < n; i++) {
+					PushMemberJoined(members[i]->id, userid, gcid);
+				}
+				FreeUserArray(members, n);
+				FreeChannelObject(ch);
 				InsertError(responsebuild, 0);
 			} else {
 				InsertError(responsebuild, 2);
 			}
-		} else if (strcmp(endpoint, "RemoveFromGC") == 0) {
+		} else if (strcmp(endpoint, "GC_KickMember") == 0) {
+			UserSession search;
+			search.con = *con;
+			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
+			if (!usrses) {
+				InsertError(responsebuild, 1);
+				goto finishresp;
+			}
+			YampUser* usr = usrses->user;
+			char* userid = cJSON_GetStringValue(
+				cJSON_GetObjectItem(PayloadParsed, "user"));
+			char* gcid =
+				cJSON_GetStringValue(cJSON_GetObjectItem(PayloadParsed, "gc"));
+			if (!userid) {
+				InsertError(responsebuild, 3);
+				goto finishresp;
+			}
+			if (!gcid) {
+				InsertError(responsebuild, 3);
+				goto finishresp;
+			}
+			if (IsGCOwner(usr->id, gcid) && IsInGC(userid, gcid)) {
+				RemoveMemberFromGC(userid, gcid);
+				YampUser** members;
+				int n = ListGCMembersObjectsFromID(gcid, &members);
+				for (int i = 0; i < n; i++) {
+					PushMemberLeft(members[i]->id, userid, gcid);
+				}
+				FreeUserArray(members, n);
+				PushChannelDeleted(userid, gcid);
+				InsertError(responsebuild, 0);
+			} else {
+				InsertError(responsebuild, 2);
+			}
+		} else if (strcmp(endpoint, "LeaveGC") == 0) {
+			UserSession search;
+			search.con = *con;
+			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
+			if (!usrses) {
+				InsertError(responsebuild, 1);
+				goto finishresp;
+			}
+			YampUser* usr = usrses->user;
+			char* gcid =
+				cJSON_GetStringValue(cJSON_GetObjectItem(PayloadParsed, "gc"));
+			if (!gcid) {
+				InsertError(responsebuild, 3);
+				goto finishresp;
+			}
+			if (IsInGC(usr->id, gcid)) {
+				if (IsGCOwner(usr->id, gcid)) {
+					InsertError(responsebuild, 17);
+					goto finishresp;
+				}
+				RemoveMemberFromGC(usr->id, gcid);
+				YampUser** members;
+				int n = ListGCMembersObjectsFromID(gcid, &members);
+				for (int i = 0; i < n; i++) {
+					PushMemberLeft(members[i]->id, usr->id, gcid);
+				}
+				FreeUserArray(members, n);
+				PushChannelDeleted(usr->id, gcid);
+				InsertError(responsebuild, 0);
+			} else {
+				InsertError(responsebuild, 3);
+			}
+		} else if (strcmp(endpoint, "GC_TransferOwnership") == 0) {
 			UserSession search;
 			search.con = *con;
 			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
@@ -622,12 +712,19 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				goto finishresp;
 			}
 			if (IsGCOwner(usr->id, gcid)) {
-				RemoveMemberFromGC(userid, gcid);
+				SetGCOwner(gcid, userid);
+				YampUser** members;
+				YampChannel* ch = CreateChannelObjectFromID(gcid);
+				int n = ListGCMembersObjectsFromID(gcid, &members);
+				for (int i = 0; i < n; i++) {
+					PushChannelUpdated(members[i]->id, ch);
+				}
+				FreeUserArray(members, n);
+				FreeChannelObject(ch);
 				InsertError(responsebuild, 0);
 			} else {
 				InsertError(responsebuild, 2);
 			}
-
 		} else if (strcmp(endpoint, "ListSpaceMembers") == 0) {
 			UserSession search;
 			search.con = *con;
@@ -678,13 +775,15 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				InsertError(responsebuild, 3);
 				goto finishresp;
 			}
-			chat wherep;
 			if (!CanAccessChat(usr, where)) {
 				InsertError(responsebuild, 2);
 				goto finishresp;
 			}
-			chat chatCtx;
-			YAMPProcessWhere(where, fromWho, &chatCtx);
+			int chtype = GetChannelTypeFromID(where);
+			if (chtype == -1) {
+				InsertError(responsebuild, 2);
+				goto finishresp;
+			}
 
 			YampMessage msg = {0};
 			strcpy(msg.channel, where);
@@ -714,9 +813,9 @@ int ProcessRequest(char* payload, char** response, int sockid,
 			}
 			GenerateID_Inline(msg.id);
 			InsertMessage(&msg);
-			if (YAMP_IS_SPACE_TYPE(chatCtx.type)) {
+			if (YAMP_IS_SPACE_TYPE(chtype)) {
 				int outputLen;
-				char* space_id = GetSpaceFromChannelID(chatCtx.ChannelName);
+				char* space_id = GetSpaceFromChannelID(where);
 				cJSON* start = ListSpaceMembersJSONFromID(space_id);
 				for (int i = 0; i < cJSON_GetArraySize(start); i++) {
 					cJSON* user = cJSON_GetArrayItem(start, i);
@@ -725,12 +824,14 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				}
 				free(space_id);
 				cJSON_Delete(start);
-			} else if (chatCtx.type == YAMP_DM) {
-				PushRecvIM(chatCtx.OtherGuy, where, &msg, nonce);
-				PushRecvIM(fromWho, where, &msg, nonce);
-			} else if (chatCtx.type == YAMP_GC) {
+			} else if (chtype == YAMP_DM) {
+				YampChannel* ch = CreateChannelObjectFromID(where);
+				PushRecvIM(ch->people[0]->id, where, &msg, nonce);
+				PushRecvIM(ch->people[1]->id, where, &msg, nonce);
+				FreeChannelObject(ch);
+			} else if (chtype == YAMP_GC) {
 				int outputLen;
-				cJSON* start = ListGCMembersJSONFromID(chatCtx.GC_ID);
+				cJSON* start = ListGCMembersJSONFromID(where);
 				for (int i = 0; i < cJSON_GetArraySize(start); i++) {
 					cJSON* user = cJSON_GetArrayItem(start, i);
 					PushRecvIM(cJSON_GetObjectItem(user, "id")->valuestring,
@@ -766,34 +867,21 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				InsertError(responsebuild, 7);
 				goto finishresp;
 			}
-			int ok = DeleteMessage(message);
-			InsertError(responsebuild, ok ? 0 : 4);
-
-			chat chatCtx;
-			YAMPProcessWhere(msg->channel, usr->id, &chatCtx);
-			if (YAMP_IS_SPACE_TYPE(chatCtx.type)) {
-				int outputLen;
-				char* space_id = GetSpaceFromChannelID(chatCtx.ChannelName);
-				cJSON* start = ListSpaceMembersJSONFromID(space_id);
-				for (int i = 0; i < cJSON_GetArraySize(start); i++) {
-					cJSON* user = cJSON_GetArrayItem(start, i);
-					PushMessageDeleted(
-						cJSON_GetObjectItem(user, "id")->valuestring, msg->id);
-				}
-				cJSON_Delete(start);
-			} else if (chatCtx.type == YAMP_DM) {
-				PushMessageDeleted(chatCtx.OtherGuy, msg->id);
-				PushMessageDeleted(usr->id, msg->id);
-			} else if (chatCtx.type == YAMP_GC) {
-				cJSON* start = ListGCMembersJSONFromID(chatCtx.GC_ID);
-				for (int i = 0; i < cJSON_GetArraySize(start); i++) {
-					cJSON* user = cJSON_GetArrayItem(start, i);
-					PushMessageDeleted(
-						cJSON_GetObjectItem(user, "id")->valuestring, msg->id);
-				}
-				cJSON_Delete(start);
+			if (!DeleteMessage(message)) {
+				FreeMessageObject(msg);
+				InsertError(responsebuild, 4);
+				goto finishresp;
 			}
+
+			int chtype = GetChannelTypeFromID(msg->channel);
+			int n = 0;
+			char** ids = CollectChannelMemberIDs(msg->channel, chtype, &n);
+			for (int i = 0; i < n; i++)
+				PushMessageDeleted(ids[i], msg->id);
+			FreeIDList(ids, n);
+
 			FreeMessageObject(msg);
+			InsertError(responsebuild, 0);
 		} else if (strcmp(endpoint, "GetChannels") == 0) {
 			UserSession search;
 			search.con = *con;
@@ -814,7 +902,7 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				goto finishresp;
 			}
 			cJSON* channels;
-			CreateChannelsListFromName(guild, &channels);
+			CreateChannelsListJSONFromID(guild, NULL, &channels);
 			cJSON_AddItemToObject(responsepayload, "channels", channels);
 			InsertError(responsebuild, 0);
 		} else if (strcmp(endpoint, "GetUserDetails") == 0) {
@@ -857,9 +945,7 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				goto finishresp;
 			}
 
-			chat wherep;
-			if (!YAMPProcessWhere(where, usr->id, &wherep) ||
-				!CanAccessChat(usr, where)) {
+			if (!CanAccessChat(usr, where)) {
 				InsertError(responsebuild, 2);
 				goto finishresp;
 			}
@@ -911,7 +997,7 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				cJSON_GetObjectItem(PayloadParsed, "space"));
 			char* id = cJSON_GetStringValue(
 				cJSON_GetObjectItem(PayloadParsed, "channel_id"));
-			cJSON* positem = cJSON_GetObjectItem(PayloadParsed, "pos");
+			cJSON* positem = cJSON_GetObjectItem(PayloadParsed, "position");
 
 			if (!space || !id || !cJSON_IsNumber(positem)) {
 				InsertError(responsebuild, 3);
@@ -1099,7 +1185,7 @@ int ProcessRequest(char* payload, char** response, int sockid,
 			PushNewSpace(fromWho, id);
 			free(id);
 			free(channel_id);
-		} else if (strcmp(endpoint, "InsertChannel") == 0) {
+		} else if (strcmp(endpoint, "CreateChannel") == 0) {
 			UserSession search;
 			search.con = *con;
 			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
@@ -1112,144 +1198,53 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				cJSON_GetObjectItem(PayloadParsed, "space"));
 			char* name = cJSON_GetStringValue(
 				cJSON_GetObjectItem(PayloadParsed, "name"));
-			cJSON* positem = cJSON_GetObjectItem(PayloadParsed, "pos");
-			cJSON* typeitem = cJSON_GetObjectItem(PayloadParsed, "channeltype");
+			cJSON* positem = cJSON_GetObjectItem(PayloadParsed, "position");
+			cJSON* typeitem = cJSON_GetObjectItem(PayloadParsed, "type");
 			cJSON* parentitem = cJSON_GetObjectItem(PayloadParsed, "parent");
 
 			if (!space || !name) {
 				InsertError(responsebuild, 3);
 				goto finishresp;
 			}
-
-			int pos_provided = positem && cJSON_IsNumber(positem);
-			int pos = pos_provided ? positem->valueint : 0;
-
-			int type =
-				typeitem && cJSON_IsNumber(typeitem) ? typeitem->valueint : 0;
-			if (type < 40) {
-				InsertError(responsebuild, 3);
+			// getstringval from cjson returns null when you give null, so this
+			// would work if they didnt provide a parent too, as a root channel
+			char* channelid = CreateSpaceChannel(
+				space, name, typeitem->valueint,
+				cJSON_GetStringValue(parentitem),
+				(positem && !cJSON_IsNull(positem)) ? positem->valueint : -1);
+			if (!channelid) {
+				InsertError(responsebuild, 4);
 				goto finishresp;
 			}
-
-			char* parent = NULL;
-			if (parentitem && cJSON_IsString(parentitem) &&
-				parentitem->valuestring && parentitem->valuestring[0] != '\0') {
-				parent = parentitem->valuestring;
-			} else if (parentitem && !cJSON_IsNull(parentitem) &&
-					   !cJSON_IsString(parentitem)) {
-				InsertError(responsebuild, 3);
-				goto finishresp;
-			}
-
-			sqlite3_stmt* stmt;
-			if (parent) {
-				const char* parent_check_sql =
-					"SELECT 1 FROM \"channels\" "
-					"WHERE \"space\" = ? AND \"id\" = ? LIMIT 1";
-
-				if (sqlite3_prepare_v2(DB, parent_check_sql, -1, &stmt, NULL) !=
-					SQLITE_OK) {
-					InsertError(responsebuild, 1);
-					goto finishresp;
-				}
-				sqlite3_bind_text(stmt, 1, space, -1, SQLITE_STATIC);
-				sqlite3_bind_text(stmt, 2, parent, -1, SQLITE_STATIC);
-
-				int found = (sqlite3_step(stmt) == SQLITE_ROW);
-				sqlite3_finalize(stmt);
-
-				if (!found) {
-					InsertError(responsebuild, 4);
-					goto finishresp;
-				}
-			}
-
-			if (!pos_provided) {
-				const char* max_pos_sql =
-					"SELECT COALESCE(MAX(\"pos\"), -1) + 1 FROM \"channels\" "
-					"WHERE \"space\" = ? AND \"parent\" IS ?";
-
-				if (sqlite3_prepare_v2(DB, max_pos_sql, -1, &stmt, NULL) !=
-					SQLITE_OK) {
-					InsertError(responsebuild, 1);
-					goto finishresp;
-				}
-
-				sqlite3_bind_text(stmt, 1, space, -1, SQLITE_STATIC);
-				if (parent) {
-					sqlite3_bind_text(stmt, 2, parent, -1, SQLITE_STATIC);
-				} else {
-					sqlite3_bind_null(stmt, 2);
-				}
-
-				if (sqlite3_step(stmt) == SQLITE_ROW) {
-					pos = sqlite3_column_int(stmt, 0);
-				} else {
-					pos = 0;
-				}
-				sqlite3_finalize(stmt);
-			} else {
-				const char* shift_sql =
-					"UPDATE \"channels\" "
-					"SET \"pos\" = \"pos\" + 1 "
-					"WHERE \"space\" = ? AND \"parent\" IS ? AND \"pos\" >= ?";
-
-				if (sqlite3_prepare_v2(DB, shift_sql, -1, &stmt, NULL) !=
-					SQLITE_OK) {
-					InsertError(responsebuild, 1);
-					goto finishresp;
-				}
-
-				sqlite3_bind_text(stmt, 1, space, -1, SQLITE_STATIC);
-				if (parent) {
-					sqlite3_bind_text(stmt, 2, parent, -1, SQLITE_STATIC);
-				} else {
-					sqlite3_bind_null(stmt, 2);
-				}
-				sqlite3_bind_int(stmt, 3, pos);
-				sqlite3_step(stmt);
-				sqlite3_finalize(stmt);
-			}
-
-			const char* sql =
-				"INSERT INTO \"channels\" "
-				"(\"name\", \"pos\", \"space\", \"type\", \"parent\", \"id\") "
-				"VALUES (?, ?, ?, ?, ?, ?)";
-
-			if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK) {
-				InsertError(responsebuild, 1);
-				goto finishresp;
-			}
-
-			sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
-			sqlite3_bind_int(stmt, 2, pos);
-			sqlite3_bind_text(stmt, 3, space, -1, SQLITE_STATIC);
-			sqlite3_bind_int(stmt, 4, type);
-			if (parent) {
-				sqlite3_bind_text(stmt, 5, parent, -1, SQLITE_STATIC);
-			} else {
-				sqlite3_bind_null(stmt, 5);
-			}
-			char* channelid = NULL;
-			GenerateID(&channelid);
-			sqlite3_bind_text(stmt, 6, channelid, -1, SQLITE_STATIC);
-
-			if (sqlite3_step(stmt) != SQLITE_DONE) {
-				sqlite3_finalize(stmt);
-				InsertError(responsebuild, 1);
-				goto finishresp;
-			}
-
-			sqlite3_finalize(stmt);
 			InsertError(responsebuild, 0);
+			YampChannel* ch = CreateChannelObjectFromID(channelid);
 			cJSON* spacemembers = ListSpaceMembersJSONFromID(space);
 			for (int i = 0; i < cJSON_GetArraySize(spacemembers); i++) {
 				cJSON* user = cJSON_GetArrayItem(spacemembers, i);
-				PushUpdatedChannelsList(
-					cJSON_GetObjectItem(user, "id")->valuestring, space);
+				PushNewChannel(cJSON_GetObjectItem(user, "id")->valuestring,
+							   ch);
 			}
+			FreeChannelObject(ch);
 			cJSON_Delete(spacemembers);
 			free(channelid);
+		} else if (strcmp(endpoint, "DeleteChannel") == 0) {
+			UserSession search;
+			search.con = *con;
+			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
+			if (!usrses) {
+				InsertError(responsebuild, 1);
+				goto finishresp;
+			}
+			YampUser* usr = usrses->user;
+			char* channel = cJSON_GetStringValue(
+				cJSON_GetObjectItem(PayloadParsed, "channel"));
+			char* space_id = GetSpaceFromChannelID(channel);
+			if (IsInSpaceViaUserID(usr->id, space_id)) {
+				DeleteSpaceChannel(space_id, channel);
+			} else {
+				InsertError(responsebuild, 2); // Forbidden
+			}
+			free(space_id);
 		} else if (strcmp(endpoint, "SendFriendReq") == 0) {
 			char* target =
 				cJSON_GetStringValue(cJSON_GetObjectItem(PayloadParsed, "to"));
@@ -1286,10 +1281,6 @@ int ProcessRequest(char* payload, char** response, int sockid,
 		} else if (strcmp(endpoint, "AcceptFriendReq") == 0) {
 			char* sender = cJSON_GetStringValue(
 				cJSON_GetObjectItem(PayloadParsed, "user"));
-			if (!sender) {
-				InsertError(responsebuild, 3);
-				goto finishresp;
-			}
 			UserSession search;
 			search.con = *con;
 			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
@@ -1298,6 +1289,7 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				goto finishresp;
 			}
 			YampUser* usr = usrses->user;
+
 			if (DestroyFriendReq(sender, usr->id)) {
 				if (!AreFriends(sender, usr->id)) {
 					CreateFriendship(sender, usr->id);
@@ -1308,7 +1300,7 @@ int ProcessRequest(char* payload, char** response, int sockid,
 					InsertError(responsebuild, 8);
 				}
 			} else {
-				InsertError(responsebuild, 4);
+				InsertError(responsebuild, 10); // no such request
 			}
 		} else if (strcmp(endpoint, "DenyFriendReq") == 0) {
 			char* sender = cJSON_GetStringValue(
@@ -1481,7 +1473,6 @@ int ProcessRequest(char* payload, char** response, int sockid,
 			cJSON_AddStringToObject(responsepayload, "upload_token", tok->tok);
 			InsertError(responsebuild, 0);
 		} else if (strcmp(endpoint, "JoinChannel") == 0) {
-
 			UserSession search;
 			search.con = *con;
 			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
@@ -1490,45 +1481,24 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				goto finishresp;
 			}
 			YampUser* usr = usrses->user;
-
 			char* channel = cJSON_GetStringValue(
 				cJSON_GetObjectItem(PayloadParsed, "channel"));
 			if (!channel) {
 				InsertError(responsebuild, 3);
 				goto finishresp;
 			}
-			chat parsedchat;
-			YAMPProcessWhere(channel, usr->id,
-							 &parsedchat); // TODO do not use "curUsername" but
-										   // rather "curID", same for "where"
-			if (YAMP_IS_SPACE_TYPE(parsedchat.type)) {
-				YampUser** members = NULL;
-				char* space_id = GetSpaceFromChannelID(parsedchat.ChannelName);
-				int nmembers = ListSpaceMembersObjectsFromID(
-					space_id,
-					&members); // TODO fix that outdated field name to say
-							   // SpaceID
-				free(space_id);
-				for (int i = 0; i < nmembers; i++) {
-					PushJoinChannel(members[i]->id, usr->id, channel);
-					FreeUserObject(members[i]);
-				}
-				free(members);
-			} else if (parsedchat.type == YAMP_GC) {
-				YampUser** members = NULL;
-				int nmembers =
-					ListGCMembersObjectsFromID(parsedchat.GC_ID, &members);
-				for (int i = 0; i < nmembers; i++) {
-					PushJoinChannel(members[i]->id, usr->id, channel);
-					FreeUserObject(members[i]);
-				}
-				free(members);
-			} else if (parsedchat.type == YAMP_DM) {
-				PushJoinChannel(usr->id, usr->id, channel);
-				PushJoinChannel(parsedchat.OtherGuy, usr->id, channel);
+			int chtype = GetChannelTypeFromID(channel);
+			if (chtype == -1 || !CanAccessChat(usr, channel)) {
+				InsertError(responsebuild, 2);
+				goto finishresp;
 			}
+			int n = 0;
+			char** ids = CollectChannelMemberIDs(channel, chtype, &n);
+			for (int i = 0; i < n; i++)
+				PushJoinChannel(ids[i], usr->id, channel);
+			FreeIDList(ids, n);
+			InsertError(responsebuild, 0);
 		} else if (strcmp(endpoint, "LeaveChannel") == 0) {
-
 			UserSession search;
 			search.con = *con;
 			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
@@ -1537,43 +1507,23 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				goto finishresp;
 			}
 			YampUser* usr = usrses->user;
-
 			char* channel = cJSON_GetStringValue(
 				cJSON_GetObjectItem(PayloadParsed, "channel"));
 			if (!channel) {
 				InsertError(responsebuild, 3);
 				goto finishresp;
 			}
-			chat parsedchat;
-			YAMPProcessWhere(channel, usr->id,
-							 &parsedchat); // TODO do not use "curUsername" but
-										   // rather "curID", same for "where"
-			if (YAMP_IS_SPACE_TYPE(parsedchat.type)) {
-				YampUser** members = NULL;
-				char* space_id = GetSpaceFromChannelID(parsedchat.ChannelName);
-				int nmembers = ListSpaceMembersObjectsFromID(
-					space_id,
-					&members); // TODO fix that outdated field name to say
-							   // SpaceID
-				free(space_id);
-				for (int i = 0; i < nmembers; i++) {
-					PushLeftChannel(members[i]->id, usr->id, channel);
-					FreeUserObject(members[i]);
-				}
-				free(members);
-			} else if (parsedchat.type == YAMP_GC) {
-				YampUser** members = NULL;
-				int nmembers =
-					ListGCMembersObjectsFromID(parsedchat.GC_ID, &members);
-				for (int i = 0; i < nmembers; i++) {
-					PushLeftChannel(members[i]->id, usr->id, channel);
-					FreeUserObject(members[i]);
-				}
-				free(members);
-			} else if (parsedchat.type == YAMP_DM) {
-				PushLeftChannel(usr->id, usr->id, channel);
-				PushLeftChannel(parsedchat.OtherGuy, usr->id, channel);
+			int chtype = GetChannelTypeFromID(channel);
+			if (chtype == -1 || !CanAccessChat(usr, channel)) {
+				InsertError(responsebuild, 2);
+				goto finishresp;
 			}
+			int n = 0;
+			char** ids = CollectChannelMemberIDs(channel, chtype, &n);
+			for (int i = 0; i < n; i++)
+				PushLeftChannel(ids[i], usr->id, channel);
+			FreeIDList(ids, n);
+			InsertError(responsebuild, 0);
 		} else if (strcmp(endpoint, "Typing") == 0) {
 			UserSession search;
 			search.con = *con;
@@ -1583,48 +1533,26 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				goto finishresp;
 			}
 			YampUser* usr = usrses->user;
-
 			char* channel = cJSON_GetStringValue(
 				cJSON_GetObjectItem(PayloadParsed, "channel"));
 			if (!channel) {
 				InsertError(responsebuild, 3);
 				goto finishresp;
 			}
-			chat parsedchat;
-			YAMPProcessWhere(channel, usr->id,
-							 &parsedchat); // TODO do not use "curUsername" but
-										   // rather "curID", same for "where"
-			if (YAMP_IS_SPACE_TYPE(parsedchat.type)) {
-				YampUser** members = NULL;
-				char* space_id = GetSpaceFromChannelID(parsedchat.ChannelName);
-				int nmembers = ListSpaceMembersObjectsFromID(
-					space_id,
-					&members); // TODO fix that outdated field name to say
-							   // SpaceID
-				for (int i = 0; i < nmembers; i++) {
-					if (strcmp(members[i]->id, usr->id) == 0) {
-						continue;
-					}
-					PushTyping(members[i]->id, usr->id, channel);
-					FreeUserObject(members[i]);
-				}
-				free(members);
-				free(space_id);
-			} else if (parsedchat.type == YAMP_GC) {
-				YampUser** members = NULL;
-				int nmembers =
-					ListGCMembersObjectsFromID(parsedchat.GC_ID, &members);
-				for (int i = 0; i < nmembers; i++) {
-					if (strcmp(members[i]->id, usr->id) == 0) {
-						continue;
-					}
-					PushTyping(members[i]->id, usr->id, channel);
-					FreeUserObject(members[i]);
-				}
-				free(members);
-			} else if (parsedchat.type == YAMP_DM) {
-				PushTyping(parsedchat.OtherGuy, usr->id, channel);
+			int chtype = GetChannelTypeFromID(channel);
+			if (chtype == -1 || !CanAccessChat(usr, channel)) {
+				InsertError(responsebuild, 2);
+				goto finishresp;
 			}
+			int n = 0;
+			char** ids = CollectChannelMemberIDs(channel, chtype, &n);
+			for (int i = 0; i < n; i++) {
+				if (strcmp(ids[i], usr->id) == 0)
+					continue;
+				PushTyping(ids[i], usr->id, channel);
+			}
+			FreeIDList(ids, n);
+			InsertError(responsebuild, 0);
 		} else if (strcmp(endpoint, "ReactMessage") == 0) {
 			// TODO get the channel this message is in, and secure via that
 			UserSession search;
@@ -1665,6 +1593,7 @@ int ProcessRequest(char* payload, char** response, int sockid,
 			RemoveReaction(msg, usr->id, codepoint);
 		} else if (strcmp(endpoint, "SetStatus") == 0) {
 			// TODO same as above TODO
+
 			UserSession search;
 			search.con = *con;
 			UserSession* usrses = hashmap_get(UserSessionsByFD, &search);
@@ -1673,7 +1602,25 @@ int ProcessRequest(char* payload, char** response, int sockid,
 				goto finishresp;
 			}
 			YampUser* usr = usrses->user;
-
+			cJSON* statusobj = cJSON_GetObjectItem(PayloadParsed, "status");
+			if (!statusobj) {
+				InsertError(responsebuild, 3);
+				goto finishresp;
+			}
+			YampStatus* status = ParseStatusJSON(statusobj);
+			if (!status) {
+				InsertError(responsebuild, 3);
+				goto finishresp;
+			}
+			FreeStatusObject(usr->status);
+			usr->status = status;
+			int c;
+			char** related_ids = CollectRelatedUserIDs(usr->id, 1, &c);
+			for (int i = 0; i < c; i++) {
+				PushStatusUpdate(related_ids[i], usr->id, usr->status);
+			}
+			FreeStrList(related_ids, c);
+			InsertError(responsebuild, 0);
 		} else {
 			// Invalid endpoint!?
 			InsertError(responsebuild, 3);
