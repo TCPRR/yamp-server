@@ -84,7 +84,7 @@ EndpointHandlerCB* GetEndpointHandler(char* endpoint) {
 }
 #define RL_COST 1000
 #define RL_DRAIN_PER_SEC 2000
-#define RL_MAX 120000
+#define RL_MAX 40000
 
 static int64_t NowMs(void) {
 	struct timespec ts;
