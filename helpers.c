@@ -24,43 +24,52 @@ cJSON* cJSON_AddNullableStringToObject(cJSON* obj, char* key, char* str){
 	}
 }
 
-uint64_t hmap_username_hash(const void* item, uint64_t seed0, uint64_t seed1) {
-	return hashmap_sip(((YampUser*)item)->username, strlen(((YampUser*)item)->username),
-					   seed0, seed1);
-}
-int hmap_username_compare(const void* a, const void* b, void* udata) {
-	return strcmp(((const YampUser*)a)->username, ((const YampUser*)b)->username);
-}
-uint64_t hmap_userid_hash(const void* item, uint64_t seed0, uint64_t seed1) {
-	return hashmap_sip(((YampUser*)item)->id, strlen(((YampUser*)item)->id), seed0,
-					   seed1);
-}
-int hmap_userid_compare(const void* a, const void* b, void* udata) {
-	return strcmp(((const YampUser*)a)->id, ((const YampUser*)b)->id);
-}
+#define UP(x) (*(YampUser* const*)(x))
+#define SP(x) (*(UserSession* const*)(x))
+
 void hmap_username_free(void* item) {}
 void hmap_userid_free(void* item) {}
-
-uint64_t hmap_session_hash(const void* item, uint64_t seed0, uint64_t seed1) {
-	const UserSession* s = item;
-	return hashmap_sip(&s->con.fd, sizeof s->con.fd, seed0, seed1);
-}
-int hmap_session_compare(const void* a, const void* b, void* udata) {
-	int fa = ((const UserSession*)a)->con.fd;
-	int fb = ((const UserSession*)b)->con.fd;
-	return (fa > fb) - (fa < fb);
-}
 void hmap_session_free(void* item) {}
+
+uint64_t hmap_username_hash(const void* item, uint64_t s0, uint64_t s1) {
+	return hashmap_sip(UP(item)->username, strlen(UP(item)->username), s0, s1);
+}
+int hmap_username_compare(const void* a, const void* b, void* ud) {
+	return strcmp(UP(a)->username, UP(b)->username);
+}
+uint64_t hmap_userid_hash(const void* item, uint64_t s0, uint64_t s1) {
+	return hashmap_sip(UP(item)->id, strlen(UP(item)->id), s0, s1);
+}
+int hmap_userid_compare(const void* a, const void* b, void* ud) {
+	return strcmp(UP(a)->id, UP(b)->id);
+}
+uint64_t hmap_session_hash(const void* item, uint64_t s0, uint64_t s1) {
+	return hashmap_sip(&SP(item)->con.fd, sizeof SP(item)->con.fd, s0, s1);
+}
+int hmap_session_compare(const void* a, const void* b, void* ud) {
+	return SP(a)->con.fd != SP(b)->con.fd;
+}
 
 UserSession* FindSessionByFD(int fd) {
 	UserSession key = {0};
 	key.con.fd = fd;
-	return hashmap_get(UserSessionsByFD, &key);
+	UserSession* kp = &key;
+	UserSession** r = hashmap_get(UserSessionsByFD, &kp);
+	return r ? *r : NULL;
 }
-
-YampUser* FindUserByFD(int fd) {
-	UserSession* s = FindSessionByFD(fd);
-	return s ? s->user : NULL;
+UserSession* FindSessionByConnection(Connection* con) {
+	UserSession key = {0};
+	key.con = *con;
+	UserSession* kp = &key;
+	UserSession** r = hashmap_get(UserSessionsByFD, &kp);
+	return r ? *r : NULL;
+}
+YampUser* FindUserByID(const char* id) {
+	YampUser key = {0};
+	strncpy(key.id, id, sizeof key.id - 1);
+	YampUser* kp = &key;
+	YampUser** r = hashmap_get(UsersByID, &kp);
+	return r ? *r : NULL;
 }
 
 char* MakeDMChannel(const char* a, const char* b) {
@@ -121,8 +130,7 @@ char** CollectRelatedUserIDs(const char* selfid, int includeSelf, int* count) {
 		AddUniqueID(&list, count, selfid);
 	}
 
-	cJSON* spaces = NULL;
-	CreateSpacesListFromID(selfid, &spaces);
+	cJSON* spaces = CreateSpacesListJSONFromID(selfid);
 	for (int i = 0; i < cJSON_GetArraySize(spaces); i++) {
 		cJSON* idj = cJSON_GetObjectItem(cJSON_GetArrayItem(spaces, i), "id");
 		if (!cJSON_IsString(idj))
@@ -187,4 +195,33 @@ char** CollectChannelMemberIDs(const char* channel, int chtype,
 		}
 	}
 	return list;
+}
+
+
+
+FieldState ReadNullableString(const cJSON* obj, const char* key,
+									 const char** out) {
+	*out = NULL;
+	cJSON* item = cJSON_GetObjectItem(obj, key);
+	if (!item)
+		return F_ABSENT;
+	if (cJSON_IsNull(item))
+		return F_NULL;
+	if (cJSON_IsString(item) && item->valuestring) {
+		*out = item->valuestring;
+		return F_SET;
+	}
+	return F_BAD;
+}
+FieldState ReadNullableInt(const cJSON* obj, const char* key, int* out) {
+	cJSON* item = cJSON_GetObjectItem(obj, key);
+	if (!item)
+		return F_ABSENT;
+	if (cJSON_IsNull(item))
+		return F_NULL;
+	if (cJSON_IsNumber(item)) {
+		*out = item->valueint;
+		return F_SET;
+	}
+	return F_BAD;
 }

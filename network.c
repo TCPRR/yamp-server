@@ -17,9 +17,9 @@ int YAMPRecv(int fd, char **payload, uint32_t *len) {
 			return 0; // not slick
 		}
 		*payload = malloc(*len+1);
-		int totalread=0;
+		uint64_t totalread=0;
 		while (totalread < *len) {
-			int r = recv(fd, *payload + totalread, *len, 0);
+			uint64_t r = recv(fd, *payload + totalread, *len - totalread, 0);
 			totalread += r;
 		}
 		(*payload)[*len]='\0';

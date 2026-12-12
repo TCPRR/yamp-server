@@ -20,6 +20,7 @@
 #include "config.h"
 #include "globals.h"
 #include <semaphore.h>
+#include "request.h"
 
 #define PROXY_MAX_BYTES (8u * 1024 * 1024)
 #define PROXY_TIMEOUT_S 10L
@@ -372,9 +373,7 @@ int Upload_Handler(struct mg_connection* conn, void* cbdata) {
 			  blen, body);
 	return 201;
 }
-int Frontpage_Handler(struct mg_connection* conn, void* cbdata){
-
-}
+int Frontpage_Handler(struct mg_connection* conn, void* cbdata) {}
 
 static sem_t SetupDone;
 static char SetupToken[257];
@@ -386,7 +385,8 @@ static const char SETUP_FORM[] =
 	"<input type=\"hidden\" name=\"token\" value=\"%s\">"
 	"Hostname: <input name=\"hostname\" value=\"\"><br>"
 	"YAMP-HTTP Base URL: <input name=\"http_base_url\" value=\"https://\"><br>"
-	"YAMP-HTTP CDN root: <input name=\"cdn_root\" value=\"/var/www/yamp-http\"><br>"
+	"YAMP-HTTP CDN root: <input name=\"cdn_root\" "
+	"value=\"/var/www/yamp-http\"><br>"
 	"Max upload (MB): <input name=\"maxupload_mb\" value=\"512\"><br>"
 	"Max GC member count: <input name=\"gc_member\" value=\"15\"><br>"
 	"TLS full chain path: <input name=\"full_chain\" value=\"\"><br>"
@@ -397,10 +397,11 @@ int Setup_Page(struct mg_connection* conn, void* cbdata) {
 	const struct mg_request_info* ri = mg_get_request_info(conn);
 	char tok[257] = {0};
 	if (!ri->query_string ||
-		mg_get_var(ri->query_string, strlen(ri->query_string), "token",
-				   tok, sizeof tok) < 0 ||
+		mg_get_var(ri->query_string, strlen(ri->query_string), "token", tok,
+				   sizeof tok) < 0 ||
 		strcmp(tok, SetupToken) != 0) {
-		mg_send_http_error(conn, 403, "Use the URL printed in the server console");
+		mg_send_http_error(conn, 403,
+						   "Use the URL printed in the server console");
 		return 403;
 	}
 	char body[2048];
@@ -412,8 +413,14 @@ int Setup_Page(struct mg_connection* conn, void* cbdata) {
 static int GetField(const char* body, int n, const char* name, char* out,
 					size_t outsz) {
 	int r = mg_get_var(body, n, name, out, outsz);
-	if (r == -1) { out[0] = 0; return -1; }
-	if (r < 0)   { out[0] = 0; return -2; }
+	if (r == -1) {
+		out[0] = 0;
+		return -1;
+	}
+	if (r < 0) {
+		out[0] = 0;
+		return -2;
+	}
 	return 0;
 }
 
@@ -453,13 +460,16 @@ int Setup_Submit(struct mg_connection* conn, void* cbdata) {
 	while (n < (int)sizeof body - 1 &&
 		   (r = mg_read(conn, body + n, sizeof body - 1 - n)) > 0)
 		n += r;
-	if (n <= 0) { mg_send_http_error(conn, 400, "Empty body"); return 400; }
+	if (n <= 0) {
+		mg_send_http_error(conn, 400, "Empty body");
+		return 400;
+	}
 	body[n] = 0;
 
 	char tok[257] = {0}, hostname[256] = {0}, url[256] = {0};
 	char cdn_root[1024] = {0}, mb[16] = {0}, gcm[16] = {0};
 	char full_chain[1024] = {0}, priv_key[1024] = {0};
-	char *end;
+	char* end;
 	struct stat st;
 
 	GetField(body, n, "token", tok, sizeof tok);
@@ -507,11 +517,14 @@ int Setup_Submit(struct mg_connection* conn, void* cbdata) {
 			goto bad;
 	}
 
-	// write atomically so dying in between cannot cause a faulty config that can crash the server
-	// so smart ikr?
-	char* tmp = CONFIG_PATH"/config.tmp";
+	// write atomically so dying in between cannot cause a faulty config that
+	// can crash the server so smart ikr?
+	char* tmp = CONFIG_PATH "/config.tmp";
 	FILE* f = fopen(tmp, "w");
-	if (!f) { mg_send_http_error(conn, 500, "Can't write config"); return 500; }
+	if (!f) {
+		mg_send_http_error(conn, 500, "Can't write config");
+		return 500;
+	}
 	fprintf(f,
 			"hostname = \"%s\"\n"
 			"http_base_url = \"%s\"\n"
@@ -522,7 +535,7 @@ int Setup_Submit(struct mg_connection* conn, void* cbdata) {
 	if (have_tls)
 		fprintf(f, "[tls]\nfullchain_path = \"%s\"\nprivkey_path = \"%s\"\n",
 				full_chain, priv_key);
-	if (fclose(f) != 0 || rename(tmp, CONFIG_PATH"/config.toml") != 0) {
+	if (fclose(f) != 0 || rename(tmp, CONFIG_PATH "/config.toml") != 0) {
 		unlink(tmp);
 		mg_send_http_error(conn, 500, "Can't write config");
 		return 500;
@@ -546,17 +559,81 @@ int RunSetupMode(void) {
 	struct mg_callbacks cb;
 	memset(&cb, 0, sizeof cb);
 	struct mg_context* ctx = mg_start(&cb, NULL, options);
-	if (!ctx) return -1;
+	if (!ctx)
+		return -1;
 
 	mg_set_request_handler(ctx, "/setup", Setup_Submit, NULL);
 	mg_set_request_handler(ctx, "/", Setup_Page, NULL);
 
-	fprintf(stderr, "First-time setup: http://127.0.0.1:5226/?token=%s\n", SetupToken);
+	fprintf(stderr, "First-time setup: http://127.0.0.1:5226/?token=%s\n",
+			SetupToken);
 
 	sem_wait(&SetupDone);
 	sleep(1);
 	mg_stop(ctx);
 	return 0;
+}
+
+Connection* ws_connections = NULL;
+int n_ws_connections = 0;
+static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int ws_connect(const struct mg_connection* conn, void* cbdata) {
+	pthread_mutex_lock(&clients_lock);
+	ws_connections = realloc(ws_connections,(n_ws_connections+1)*sizeof(Connection));
+	Connection con = {0};
+	con.connected = 1;
+	con.ptr = conn;
+	con.fd = UINT64_MAX-n_ws_connections; // fake FDs
+	ws_connections[n_ws_connections]=con;
+	n_ws_connections++;
+	pthread_mutex_unlock(&clients_lock);
+	return 0;
+}
+
+static void ws_ready(struct mg_connection* conn, void* cbdata) {
+	mg_websocket_write(conn, MG_WEBSOCKET_OPCODE_TEXT, "{\"type\":\"hello\"}", 16);
+}
+
+static int ws_data(struct mg_connection* conn, int bits, char* data, size_t len,
+				   void* cbdata) {
+	int opcode = bits & 0xF;
+	int fin = (bits & 0x80) != 0;
+
+	switch (opcode) {
+	case MG_WEBSOCKET_OPCODE_TEXT:
+		char* s = malloc(len + 1);
+		if (!s)
+			return 0;
+		memcpy(s, data, len);
+		s[len] = '\0';
+		char* resp;
+		int ok = ProcessRequest(s,&resp,-1,NULL);
+		if(ok){
+			mg_websocket_write(conn, MG_WEBSOCKET_OPCODE_TEXT, resp, strlen(resp));
+			free(resp);
+		}
+		free(s);
+		break;
+	case MG_WEBSOCKET_OPCODE_BINARY:
+		break;
+	case MG_WEBSOCKET_OPCODE_CONNECTION_CLOSE:
+		return 0;
+	}
+	return 1;
+}
+
+static void ws_close(const struct mg_connection* conn, void* cbdata) {
+	pthread_mutex_lock(&clients_lock);
+	for(int i = 0; i<n_ws_connections; i++){
+		if(ws_connections[i].ptr==conn){
+			n_ws_connections--;
+			ws_connections[i]=ws_connections[n_ws_connections];
+			ws_connections = realloc(ws_connections,(n_ws_connections)*sizeof(Connection));
+			break;
+		}
+	}
+	pthread_mutex_unlock(&clients_lock);
 }
 int InitYAMPHTTP(void) {
 	config.http_base_url = "https://yamp.root.sx";
@@ -574,6 +651,8 @@ int InitYAMPHTTP(void) {
 	mg_set_request_handler(ctx, "/cdn/upload/", Upload_Handler, "/cdn/upload/");
 	mg_set_request_handler(ctx, "/cdn/proxy", Proxy_Handler, NULL);
 	mg_set_request_handler(ctx, "/", Frontpage_Handler, NULL);
+	mg_set_websocket_handler(ctx, "/ws", ws_connect, ws_ready,
+							 ws_data, ws_close, NULL);
 
 	signal(SIGPIPE, SIG_IGN);
 	curl_global_init(CURL_GLOBAL_DEFAULT);

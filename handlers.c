@@ -11,34 +11,11 @@
 #include <openssl/sha.h>
 #include <openssl/rand.h>
 #include "handlers.h"
+#include "roles.h"
 
-char* Base36(unsigned long num, char* buf) {
-	const char* alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
-	char* p = buf;
-	char* start = buf;
-
-	if (num == 0) {
-		buf[0] = '0';
-		buf[1] = '\0';
-		return buf;
-	}
-
-	while (num > 0) {
-		*p++ = alphabet[num % 36];
-		num /= 36;
-	}
-	*p = '\0';
-
-	p--;
-	while (start < p) {
-		char tmp = *start;
-		*start = *p;
-		*p = tmp;
-		start++;
-		p--;
-	}
-
-	return buf;
+static void CopyID(char* dst, size_t cap, const char* src) {
+	strncpy(dst, src ? src : "", cap - 1);
+	dst[cap - 1] = '\0';
 }
 int64_t NowMs(void) {
 	struct timespec ts;
@@ -345,44 +322,65 @@ char* GetUserIDFromName(char* name) {
 	sqlite3_finalize(stmt);
 	return NULL;
 }
-int CreateSpaceObjectFromName(char* name, cJSON** output) {
-	const char* sql = "SELECT id, display_name FROM spaces WHERE id "
-					  "= ?";
-	sqlite3_stmt* stmt;
-	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
-	sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
-
-	if (sqlite3_step(stmt) == SQLITE_ROW) {
-		*output = cJSON_CreateObject();
-		cJSON_AddStringToObject(*output, "name", name);
-		cJSON_AddStringToObject(*output, "id",
-								(char*)sqlite3_column_text(stmt, 0));
-		cJSON_AddStringToObject(*output, "display_name",
-								(char*)sqlite3_column_text(stmt, 1));
-		sqlite3_finalize(stmt);
-		return 1;
-	} else {
-		sqlite3_finalize(stmt);
-		return 0;
-	}
-	sqlite3_finalize(stmt);
-
-	return 1;
+YampSpace* DupSpaceObject(YampSpace* in) {
+	YampSpace* heapspace = malloc(sizeof(*heapspace));
+	strncpy((heapspace)->id, in->id, 17);
+	heapspace->name = dup0(in->name);
+	heapspace->displayname = dup0(in->displayname);
+	heapspace->icon = dup0(in->icon);
+	heapspace->banner = dup0(in->banner);
+	heapspace->description = dup0(in->description);
+	heapspace->owner = dup0(in->owner);
+	heapspace->type = in->type;
+	return heapspace;
 }
-int CreateSpaceObjectFromID(char* id, cJSON** output) {
-	const char* sql = "SELECT name, display_name FROM spaces WHERE id "
-					  "= ?";
+void FreeSpaceObject(YampSpace* in) {
+	free(in->name);
+	free(in->displayname);
+	free(in->icon);
+	free(in->banner);
+	free(in->description);
+	free(in->owner);
+	free(in);
+}
+YampSpace* CreateSpaceObjectFromID(char* id) {
+	const char* sql =
+		"SELECT name,display_name,icon,banner,description,type,owner FROM "
+		"spaces WHERE id "
+		"= ?";
 	sqlite3_stmt* stmt;
 	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
 	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
 
 	if (sqlite3_step(stmt) == SQLITE_ROW) {
-		*output = cJSON_CreateObject();
-		cJSON_AddNullableStringToObject(*output, "id", id);
-		cJSON_AddNullableStringToObject(*output, "name",
-										(char*)sqlite3_column_text(stmt, 0));
-		cJSON_AddNullableStringToObject(*output, "display_name",
-										(char*)sqlite3_column_text(stmt, 1));
+		YampSpace* output = malloc(sizeof(YampSpace));
+		*output = (YampSpace){0};
+		strncpy((output)->id, id, 17);
+		(output)->name = dup0(sqlite3_column_text(stmt, 0));
+		(output)->displayname = dup0(sqlite3_column_text(stmt, 1));
+		(output)->icon = dup0(sqlite3_column_text(stmt, 2));
+		(output)->banner = dup0(sqlite3_column_text(stmt, 3));
+		(output)->description = dup0(sqlite3_column_text(stmt, 4));
+		(output)->type = sqlite3_column_int(stmt, 5);
+		(output)->owner = dup0(sqlite3_column_text(stmt, 6));
+		sqlite3_finalize(stmt);
+		return output;
+	} else {
+		sqlite3_finalize(stmt);
+		return NULL;
+	}
+	sqlite3_finalize(stmt);
+}
+int IsSpaceOwner(char* space_id, char* id) {
+	const char* sql = "SELECT 1 FROM "
+					  "spaces WHERE owner = ? AND id "
+					  "= ?";
+	sqlite3_stmt* stmt;
+	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
+	sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, space_id, -1, SQLITE_STATIC);
+
+	if (sqlite3_step(stmt) == SQLITE_ROW) {
 		sqlite3_finalize(stmt);
 		return 1;
 	} else {
@@ -390,8 +388,50 @@ int CreateSpaceObjectFromID(char* id, cJSON** output) {
 		return 0;
 	}
 	sqlite3_finalize(stmt);
+}
+cJSON* CreateSpaceJSON(YampSpace* in) {
+	if (!in) {
+		return NULL;
+	}
+	cJSON* out = cJSON_CreateObject();
+	cJSON_AddNullableStringToObject(out, "id", in->id);
+	cJSON_AddNullableStringToObject(out, "name", in->name);
+	cJSON_AddNullableStringToObject(out, "display_name", in->displayname);
+	cJSON_AddNullableStringToObject(out, "icon", in->icon);
+	cJSON_AddNullableStringToObject(out, "banner", in->banner);
+	cJSON_AddNullableStringToObject(out, "description", in->description);
+	cJSON_AddNullableStringToObject(out, "owner", in->owner);
+	cJSON_AddNumberToObject(out, "type", in->type);
+	return out;
+}
+cJSON* CreateSpaceJSONFromID(char* id) {
+	YampSpace* space = CreateSpaceObjectFromID(id);
+	if (!space) {
+		return NULL;
+	}
+	cJSON* out = CreateSpaceJSON(space);
+	FreeSpaceObject(space);
+	return out;
+}
+int UpdateSpace(char* id, YampSpace* newspace) {
+	// dont include name and owner here for safety
+	// those will get their own handling, like users
+	const char* sql =
+		"UPDATE spaces SET display_name=?,icon=?,banner=?,description=?,type=? "
+		"WHERE id=?";
+	sqlite3_stmt* stmt;
+	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
+	sqlite3_bind_text(stmt, 1, newspace->displayname, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, newspace->icon, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 3, newspace->banner, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 4, newspace->description, -1, SQLITE_STATIC);
+	sqlite3_bind_int(stmt, 5, newspace->type);
+	sqlite3_bind_text(stmt, 6, id, -1, SQLITE_STATIC);
+	int ok = sqlite3_step(stmt) == SQLITE_DONE;
 
-	return 1;
+	sqlite3_finalize(stmt);
+
+	return ok;
 }
 int CreateUserObjectFromID(const char* id, YampUser** output) {
 	const char* sql = "SELECT name, display_name, pfp, description "
@@ -421,7 +461,7 @@ int CreateUserObjectFromID(const char* id, YampUser** output) {
 
 	sqlite3_finalize(stmt);
 
-	const YampUser* usr = hashmap_get(UsersByID, *output);
+	const YampUser* usr = FindUserByID(id);
 
 	if (usr && usr->status && strcmp(usr->status->status, "offline") != 0) {
 		(*output)->status = DupStatusObject(usr->status);
@@ -484,11 +524,494 @@ cJSON* GetSpaceDetailsFromInvite(const char* invite) {
 
 	cJSON* space = NULL;
 	if (sqlite3_step(stmt) == SQLITE_ROW) {
-		CreateSpaceObjectFromID((const char*)sqlite3_column_text(stmt, 0),
-								&space);
+		space = CreateSpaceJSONFromID(sqlite3_column_text(stmt, 0));
 	}
 	sqlite3_finalize(stmt);
 	return space;
+}
+cJSON* CreateRoleJSON(const YampRole* r) {
+	cJSON* obj = cJSON_CreateObject();
+	if (!obj)
+		return NULL;
+	char perms[24];
+	snprintf(perms, sizeof perms, "%llu", (unsigned long long)r->perms);
+	cJSON_AddNullableStringToObject(obj, "id", r->id);
+	cJSON_AddNullableStringToObject(obj, "name", r->name);
+	cJSON_AddNumberToObject(obj, "index", r->idx);
+	cJSON_AddStringToObject(obj, "perms", perms);
+	return obj;
+}
+
+cJSON* CreateRolesArrayJSON(YampRole* const* roles, int n) {
+	cJSON* arr = cJSON_CreateArray();
+	if (!arr)
+		return NULL;
+	for (int i = 0; i < n; i++) {
+		cJSON* o = CreateRoleJSON(roles[i]);
+		if (!o || !cJSON_AddItemToArray(arr, o)) {
+			cJSON_Delete(o);
+			cJSON_Delete(arr);
+			return NULL;
+		}
+	}
+	return arr;
+}
+static YampRole* RoleFromRow(sqlite3_stmt* stmt) {
+	YampRole* r = calloc(1, sizeof *r);
+	if (!r)
+		return NULL;
+	const char* id = (const char*)sqlite3_column_text(stmt, 0);
+	snprintf(r->id, sizeof r->id, "%s", id ? id : "");
+	r->name = dup0((const char*)sqlite3_column_text(stmt, 1));
+	r->idx = sqlite3_column_int(stmt, 2);
+	r->perms = (YampPerms)sqlite3_column_int64(stmt, 3);
+	return r;
+}
+
+void FreeRoleObject(YampRole* r) {
+	if (!r)
+		return;
+	free(r->name);
+	free(r);
+}
+
+void FreeRoleArray(YampRole** arr, int n) {
+	for (int i = 0; i < n; i++)
+		FreeRoleObject(arr[i]);
+	free(arr);
+}
+
+YampRole* DupRoleObject(const YampRole* in) {
+	YampRole* r = malloc(sizeof *r);
+	if (!r)
+		return NULL;
+	*r = *in;
+	r->name = dup0(in->name);
+	return r;
+}
+
+YampRole* CreateRoleObjectFromID(const char* sid, const char* rid) {
+	const char* sql = "SELECT id,name,idx,perm FROM roles "
+					  "WHERE \"space-id\"=? AND id=?";
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return NULL;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, rid, -1, SQLITE_STATIC);
+
+	YampRole* r = NULL;
+	if (sqlite3_step(stmt) == SQLITE_ROW)
+		r = RoleFromRow(stmt);
+	sqlite3_finalize(stmt);
+	return r;
+}
+
+int ListRoleObjectsFromSpaceID(const char* sid, YampRole*** out) {
+	const char* sql = "SELECT id,name,idx,perm FROM roles "
+					  "WHERE \"space-id\"=? ORDER BY idx";
+	sqlite3_stmt* stmt;
+	*out = NULL;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return -1;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+
+	YampRole** arr = NULL;
+	int n = 0, cap = 0;
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		if (n == cap) {
+			cap = cap ? cap * 2 : 8;
+			YampRole** g = realloc(arr, cap * sizeof *arr);
+			if (!g)
+				goto fail;
+			arr = g;
+		}
+		YampRole* r = RoleFromRow(stmt);
+		if (!r)
+			goto fail;
+		arr[n++] = r;
+	}
+	sqlite3_finalize(stmt);
+	*out = arr;
+	return n;
+
+fail:
+	FreeRoleArray(arr, n);
+	sqlite3_finalize(stmt);
+	return -1;
+}
+cJSON* ListRolesJSONFromSpaceID(const char* sid) {
+	YampRole** roles;
+	int n = ListRoleObjectsFromSpaceID(sid, &roles);
+	if (n < 0)
+		return NULL;
+	cJSON* arr = CreateRolesArrayJSON(roles, n);
+	FreeRoleArray(roles, n);
+	return arr;
+}
+/*****************************************************************
+	int CreateRole
+	@param char* space_id	Space ID
+	@param char* idx	Index to insert at, can be set to -1 for top-most
+	@param char* name	Initial name
+	@param char* init_id	(Nullable for an automatically generated one)
+*****************************************************************/
+int CreateRole(char* space_id, int idx, char* name, char* init_id,
+			   YampPerms init_perms) {
+	if (idx != -1) {
+		// reposition the roles
+		const char* psql = "UPDATE \"roles\" SET \"idx\" = \"idx\"+1 WHERE "
+						   "\"idx\" >= ? AND \"space-id\" = ?";
+		sqlite3_stmt* pstmt;
+
+		if (sqlite3_prepare_v2(DB, psql, -1, &pstmt, NULL) != SQLITE_OK)
+			return 0;
+		sqlite3_bind_int(pstmt, 1, idx);
+		sqlite3_bind_text(pstmt, 2, space_id, -1, SQLITE_STATIC);
+		if (sqlite3_step(pstmt) != SQLITE_DONE) {
+			sqlite3_finalize(pstmt);
+			return 0;
+		}
+		sqlite3_finalize(pstmt);
+	}
+	int processed_idx = 0;
+	if (idx == -1) {
+		const char* sql =
+			"SELECT idx FROM \"roles\" ORDER BY idx DESC LIMIT 1;";
+		sqlite3_stmt* stmt;
+		if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+			return 0;
+		int rc = sqlite3_step(stmt);
+		if (rc == SQLITE_ROW) {
+			processed_idx = sqlite3_column_int(stmt, 0);
+		} else {
+			// stay 0, the init val
+		}
+		sqlite3_finalize(stmt);
+	} else {
+		processed_idx = idx;
+	}
+	const char* sql = "INSERT INTO \"roles\" "
+					  "(\"space-id\",\"id\",\"name\",\"idx\",\"perm\") "
+					  "VALUES (?,?,?,?,?)";
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+
+	sqlite3_bind_text(stmt, 1, space_id, -1, SQLITE_STATIC);
+	char id[17]; // if i put it inside that if, it'll get popped out the stack
+				 // and dangle, C has block-level freeing of stack
+	// SQLITE_STATIC expects consts
+	if (!init_id) {
+		GenerateID_Inline(id);
+		sqlite3_bind_text(stmt, 2, id, -1, SQLITE_STATIC);
+	} else {
+		sqlite3_bind_text(stmt, 2, init_id, -1, SQLITE_STATIC);
+	}
+	if (name) {
+		sqlite3_bind_text(stmt, 3, name, -1, SQLITE_STATIC);
+	} else {
+		sqlite3_bind_text(stmt, 3, "New Role", -1, SQLITE_STATIC);
+	}
+	sqlite3_bind_int(stmt, 4, processed_idx);
+	sqlite3_bind_int64(stmt, 5, init_perms);
+	if (sqlite3_step(stmt) != SQLITE_DONE) {
+		sqlite3_finalize(stmt);
+		return 0;
+	}
+	sqlite3_finalize(stmt);
+	return 1;
+}
+int GrantRole(char* role_id, char* space_id, char* user_id) {
+	if (!IsInSpaceViaUserID(user_id, space_id)) {
+		return 0;
+	}
+	const char* sql = "INSERT INTO \"user-role\" (\"space-id\", \"user-id\", "
+					  "\"role-id\") VALUES (?,?,?)";
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+
+	sqlite3_bind_text(stmt, 1, space_id, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, user_id, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 3, role_id, -1, SQLITE_STATIC);
+	int rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	return rc == SQLITE_DONE;
+}
+
+int GetRoleIdx(const char* sid, const char* rid, int* idx) {
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(
+			DB, "SELECT idx FROM roles WHERE \"space-id\"=? AND id=?", -1,
+			&stmt, NULL) != SQLITE_OK)
+		return 0;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, rid, -1, SQLITE_STATIC);
+	int ok = sqlite3_step(stmt) == SQLITE_ROW;
+	if (ok)
+		*idx = sqlite3_column_int(stmt, 0);
+	sqlite3_finalize(stmt);
+	return ok;
+}
+
+int GetMaxRoleIdx(const char* sid) {
+	sqlite3_stmt* stmt;
+	int m = 0;
+	if (sqlite3_prepare_v2(DB,
+						   "SELECT COALESCE(MAX(idx),0) FROM roles WHERE "
+						   "\"space-id\"=?",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	if (sqlite3_step(stmt) == SQLITE_ROW)
+		m = sqlite3_column_int(stmt, 0);
+	sqlite3_finalize(stmt);
+	return m;
+}
+
+// returns the highest idx'd role they can manage
+int GetRoleManageContext(char* uid, char* sid, int* top) {
+	if (IsSpaceOwner(sid, uid)) {
+		*top = INT_MAX;
+		return 1;
+	}
+	YampPerms p;
+	if (!GetUserPermsInSpace(uid, sid, &p))
+		return 0;
+	if (!(p & (YAMP_PERM_ADMINISTRATOR | YAMP_PERM_MANAGE_ROLES)))
+		return 0;
+
+	const char* sql =
+		"SELECT COALESCE(MAX(r.idx),0) FROM roles r WHERE r.\"space-id\"=?2 "
+		"AND (r.idx=0 OR r.id IN (SELECT \"role-id\" FROM \"user-role\" "
+		"WHERE \"user-id\"=?1 AND \"space-id\"=?2))";
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+	sqlite3_bind_text(stmt, 1, uid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, sid, -1, SQLITE_STATIC);
+	*top = 0;
+	if (sqlite3_step(stmt) == SQLITE_ROW)
+		*top = sqlite3_column_int(stmt, 0);
+	sqlite3_finalize(stmt);
+	return 1;
+}
+// A full uint64_t bitmask leaves no space for the function success, so we use
+// an out parameter for the value instead
+int GetUserPermsInSpace(char* uid, char* sid, YampPerms* out) {
+	if (IsSpaceOwner(sid, uid)) {
+		*out = YAMP_PERM_ADMINISTRATOR;
+		return 1;
+	}
+
+	// Membership check (otherwise non-members would get base perms)
+	const char* msql = "SELECT 1 FROM \"user-space\" "
+					   "WHERE \"user-id\" = ? AND \"space-id\" = ?";
+
+	// Base role (idx 0) + every role the user has, lowest idx first
+	const char* sql =
+		"SELECT r.\"perm\" FROM \"roles\" r "
+		"WHERE r.\"space-id\" = ?2 AND (r.\"idx\" = 0 OR r.\"id\" IN "
+		"  (SELECT \"role-id\" FROM \"user-role\" "
+		"   WHERE \"user-id\" = ?1 AND \"space-id\" = ?2)) "
+		"ORDER BY r.\"idx\" ASC";
+
+	sqlite3_stmt* stmt;
+
+	if (sqlite3_prepare_v2(DB, msql, -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+	sqlite3_bind_text(stmt, 1, uid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, sid, -1, SQLITE_STATIC);
+	int member = sqlite3_step(stmt) == SQLITE_ROW;
+	sqlite3_finalize(stmt);
+	if (!member)
+		return 0;
+
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+	sqlite3_bind_text(stmt, 1, uid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, sid, -1, SQLITE_STATIC);
+
+	uint64_t acc = 0;
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		acc |= (uint64_t)sqlite3_column_int64(stmt, 0);
+	}
+	sqlite3_finalize(stmt);
+
+	*out = (YampPerms)acc;
+	return 1;
+}
+
+int RevokeRole(const char* rid, const char* sid, const char* uid) {
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(DB,
+						   "DELETE FROM \"user-role\" WHERE \"space-id\"=? "
+						   "AND \"user-id\"=? AND \"role-id\"=?",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, uid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 3, rid, -1, SQLITE_STATIC);
+	int ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(DB) > 0;
+	sqlite3_finalize(stmt);
+	return ok;
+}
+int UpdateRole(const char* sid, const char* rid, const char* name,
+			   int set_perm, YampPerms perm) {
+	const char* sql =
+		"UPDATE roles SET name=COALESCE(?3,name), "
+		"perm=CASE WHEN ?4 THEN ?5 ELSE perm END "
+		"WHERE \"space-id\"=?1 AND id=?2";
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, rid, -1, SQLITE_STATIC);
+	if (name)
+		sqlite3_bind_text(stmt, 3, name, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 3);
+	sqlite3_bind_int(stmt, 4, set_perm);
+	sqlite3_bind_int64(stmt, 5, (sqlite3_int64)perm);
+	int ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(DB) > 0; // if anything even happened lmao
+	sqlite3_finalize(stmt);
+	return ok;
+}
+int DeleteRole(const char* sid, const char* rid) {
+	int idx;
+	if (!GetRoleIdx(sid, rid, &idx) ||
+		idx == 0) // base role is perm, do NOT EVER allow deleting it otherwise
+				  // state fucks up
+		return 0;
+
+	sqlite3_stmt* stmt = NULL;
+	int rc;
+
+	if (sqlite3_exec(DB, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+		return 0;
+
+	// drop every grant of this role
+	if (sqlite3_prepare_v2(DB,
+						   "DELETE FROM \"user-role\" "
+						   "WHERE \"space-id\" = ? AND \"role-id\" = ?",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, rid, -1, SQLITE_STATIC);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE)
+		goto fail;
+
+	// the role itself
+	if (sqlite3_prepare_v2(
+			DB, "DELETE FROM roles WHERE \"space-id\" = ? AND id = ?", -1,
+			&stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, rid, -1, SQLITE_STATIC);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE || sqlite3_changes(DB) != 1)
+		goto fail;
+
+	// close the gap above it
+	if (sqlite3_prepare_v2(DB,
+						   "UPDATE roles SET idx = idx - 1 "
+						   "WHERE \"space-id\" = ? AND idx > ?",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_int(stmt, 2, idx);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE)
+		goto fail;
+
+	if (sqlite3_exec(DB, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+		goto fail;
+	return 1;
+
+fail:
+	sqlite3_finalize(stmt);
+	sqlite3_exec(DB, "ROLLBACK", NULL, NULL, NULL);
+	return 0;
+}
+
+int MoveRole(const char* sid, const char* rid, int new_idx, int* final_idx) {
+	int old;
+	if (!GetRoleIdx(sid, rid, &old) || old == 0)
+		return 0;
+
+	int max = GetMaxRoleIdx(sid);
+	if (new_idx < 1)
+		new_idx = 1;
+	if (new_idx > max)
+		new_idx = max;
+	*final_idx = new_idx;
+	if (new_idx == old)
+		return 1;
+
+	sqlite3_stmt* stmt = NULL;
+	int rc;
+
+	if (sqlite3_exec(DB, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+		return 0;
+
+	if (sqlite3_prepare_v2(DB,
+						   "UPDATE roles SET idx = -1 "
+						   "WHERE \"space-id\" = ? AND id = ?",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, rid, -1, SQLITE_STATIC);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE)
+		goto fail;
+
+	const char* shift =
+		new_idx > old ? "UPDATE roles SET idx = idx - 1 "
+						"WHERE \"space-id\" = ?1 AND idx > ?2 AND idx <= ?3"
+					  : "UPDATE roles SET idx = idx + 1 "
+						"WHERE \"space-id\" = ?1 AND idx >= ?3 AND idx < ?2";
+	if (sqlite3_prepare_v2(DB, shift, -1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_text(stmt, 1, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_int(stmt, 2, old);
+	sqlite3_bind_int(stmt, 3, new_idx);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE)
+		goto fail;
+
+	if (sqlite3_prepare_v2(DB,
+						   "UPDATE roles SET idx = ? "
+						   "WHERE \"space-id\" = ? AND id = ?",
+						   -1, &stmt, NULL) != SQLITE_OK)
+		goto fail;
+	sqlite3_bind_int(stmt, 1, new_idx);
+	sqlite3_bind_text(stmt, 2, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 3, rid, -1, SQLITE_STATIC);
+	rc = sqlite3_step(stmt);
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (rc != SQLITE_DONE)
+		goto fail;
+
+	if (sqlite3_exec(DB, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+		goto fail;
+	return 1;
+
+fail:
+	sqlite3_finalize(stmt);
+	sqlite3_exec(DB, "ROLLBACK", NULL, NULL, NULL);
+	return 0;
 }
 int AreFriends(const char* user1, const char* user2) {
 	const char* sql = "SELECT 1 FROM friendship "
@@ -685,7 +1208,7 @@ fail:
 	cJSON_Delete(array);
 	return 0;
 }
-int CreateSpacesListFromID(const char* name, cJSON** output) {
+cJSON* CreateSpacesListJSONFromID(const char* name) {
 
 	const char* sql =
 		"SELECT \"space-id\" FROM \"user-space\" WHERE \"user-id\" = ?";
@@ -700,26 +1223,16 @@ int CreateSpacesListFromID(const char* name, cJSON** output) {
 	cJSON* array = cJSON_CreateArray();
 	for (int rc = sqlite3_step(stmt); rc == SQLITE_ROW;
 		 rc = sqlite3_step(stmt)) {
-		cJSON* userObj;
-		if (CreateSpaceObjectFromID((char*)sqlite3_column_text(stmt, 0),
-									&userObj)) {
+		cJSON* userObj =
+			CreateSpaceJSONFromID((char*)sqlite3_column_text(stmt, 0));
+		if (userObj) {
 			cJSON_AddItemToArray(array, userObj);
 		}
 	}
 
 	sqlite3_finalize(stmt);
 
-	*output = array;
-	return 1;
-}
-int CreateSpacesListFromUsername(const char* name, cJSON** output) {
-	char* id = GetUserIDFromName(name);
-	if (!id) {
-		return 0;
-	}
-	int ret = CreateSpacesListFromID(id, output);
-	free(id);
-	return ret;
+	return array;
 }
 
 typedef struct {
@@ -770,7 +1283,7 @@ cJSON* ListSpaceMembersJSONFromID(char* id) {
 	sqlite3_finalize(stmt);
 	return members;
 }
-int CanAccessChat(const YampUser* usr, char* id) {
+int IsInChannelID(const YampUser* usr, char* id) {
 	int type = GetChannelTypeFromID(id);
 	if (YAMP_IS_SPACE_TYPE(type)) {
 		return IsInSpaceViaUserID(usr->id, GetSpaceFromChannelID(id));
@@ -778,13 +1291,23 @@ int CanAccessChat(const YampUser* usr, char* id) {
 	switch (type) {
 	case YAMP_GC:
 		return IsInGC(usr->id, id);
-	case YAMP_DM:
-		return 1; // its validified in YAMPProcessWhere
+	case YAMP_DM: {
+		char* sep = strchr(id, '|');
+		if (!sep)
+			return 0;
+
+		size_t ulen = strlen(usr->id);
+		size_t alen = (size_t)(sep - id);
+
+		if (alen == ulen && memcmp(id, usr->id, ulen) == 0)
+			return 1;
+		return strcmp(sep + 1, usr->id) == 0;
+	}
 	default:
 		return 0;
 	}
 }
-int CanAccessChannel(const YampUser* usr, const YampChannel* ch) {
+int IsInChannel(const YampUser* usr, const YampChannel* ch) {
 	if (!usr || !ch)
 		return 0;
 
@@ -1063,6 +1586,131 @@ int InsertAttachmentForMessageID(char* msg_id, YampAttachment* att) {
 	sqlite3_finalize(stmt);
 	return idx;
 }
+int MessageExists(const char* msg_id) {
+	if (!msg_id)
+		return 0;
+
+	const char* sql = "SELECT 1 FROM \"messages\" WHERE \"id\" = ? LIMIT 1";
+	sqlite3_stmt* stmt;
+
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return 0;
+
+	sqlite3_bind_text(stmt, 1, msg_id, -1, SQLITE_STATIC);
+
+	int exists = sqlite3_step(stmt) == SQLITE_ROW;
+
+	sqlite3_finalize(stmt);
+	return exists;
+}
+/*********************************************************
+ * GetMessageAuthorID
+ * @return the author's user ID, or NULL if the message
+ *         doesn't exist (HEAP! FREE THIS AS THE CALLER)
+ *********************************************************/
+char* GetMessageAuthorID(const char* msg_id) {
+	if (!msg_id)
+		return NULL;
+
+	const char* sql = "SELECT \"author\" FROM \"messages\" WHERE \"id\" = ?";
+	sqlite3_stmt* stmt;
+
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return NULL;
+
+	sqlite3_bind_text(stmt, 1, msg_id, -1, SQLITE_STATIC);
+
+	char* author = NULL;
+	if (sqlite3_step(stmt) == SQLITE_ROW) {
+		const char* a = (const char*)sqlite3_column_text(stmt, 0);
+		if (a)
+			author = strdup(a);
+	}
+
+	sqlite3_finalize(stmt);
+	return author;
+}
+void FreeMentionObject(YampMention* mention) {
+	if (!mention) {
+		return;
+	}
+	free(mention);
+}
+void FreeMentionArray(YampMention** mentions, int n) {
+	for (int i = 0; i < n; i++) {
+		FreeMentionObject(mentions[i]);
+	}
+	free(mentions);
+}
+YampMention* DupMentionObject(YampMention* mention) {
+	YampMention* heapmtn = malloc(sizeof(*heapmtn));
+	*heapmtn = *mention;
+	return heapmtn;
+}
+int ListMentionObjects(char* msg_id, YampMention*** out) {
+	const char* sql = "SELECT \"user-id\",\"msg-id\" FROM mentions WHERE "
+					  "\"msg-id\"=? ORDER BY idx";
+	sqlite3_stmt* stmt;
+	sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL);
+	sqlite3_bind_text(stmt, 1, msg_id, -1, SQLITE_STATIC);
+
+	YampMention** mentions = NULL;
+	int nMentions = 0;
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		mentions = realloc(mentions, sizeof(YampMention*) * (nMentions + 1));
+		YampMention mention;
+		strncpy(mention.uid, sqlite3_column_text(stmt, 0),
+				sizeof(mention.uid) - 1);
+		strncpy(mention.mid, sqlite3_column_text(stmt, 1),
+				sizeof(mention.mid) - 1);
+		mentions[nMentions] = DupMentionObject(&mention);
+		nMentions++;
+	}
+	sqlite3_finalize(stmt);
+	*out = mentions;
+	return nMentions;
+}
+int InsertMention(YampMention* mention) {
+	if (!mention)
+		return -1;
+
+	const char* sql =
+		"INSERT OR IGNORE INTO mentions(\"msg-id\",idx,\"user-id\") "
+		"VALUES(?1,(SELECT COALESCE(MAX(idx)+1,0) FROM mentions "
+		"WHERE \"msg-id\"=?1),?2) RETURNING idx";
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return -1;
+	sqlite3_bind_text(stmt, 1, mention->mid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, mention->uid, -1, SQLITE_STATIC);
+
+	int idx = -1;
+	if (sqlite3_step(stmt) ==
+		SQLITE_ROW) { // an ignored duplicate returns no row
+		idx = sqlite3_column_int(stmt, 0);
+		if (sqlite3_step(stmt) != SQLITE_DONE)
+			idx = -1;
+	}
+	sqlite3_finalize(stmt);
+	return idx;
+}
+cJSON* CreateMentionJSON(YampMention* mention) {
+	cJSON* obj = cJSON_CreateObject();
+	cJSON_AddStringToObject(obj, "user_id", mention->uid);
+	cJSON_AddStringToObject(obj, "message_id", mention->mid);
+	return obj; // very meowsome
+}
+cJSON* ListMentionsJSON(char* msg_id) {
+	YampMention** list;
+	int nlist = ListMentionObjects(msg_id, &list);
+	cJSON* arr = cJSON_CreateArray();
+	for (int i = 0; i < nlist; i++) {
+		cJSON_AddItemToArray(arr, CreateMentionJSON(list[i]));
+		FreeMentionObject(list[i]);
+	}
+	free(list);
+	return arr;
+}
 int InsertReactionForMessageID(const char* msg_id, const char* user_id,
 							   const char* codepoint) {
 	if (!msg_id || !user_id || !codepoint)
@@ -1197,9 +1845,15 @@ void FreeMessageFields(YampMessage* msg) {
 	for (int i = 0; i < msg->nAttachments; i++) {
 		FreeAttachmentObject(msg->attachments[i]);
 	}
+	for (int i = 0; i < msg->nMentions; i++) {
+		FreeMentionObject(msg->mentions[i]);
+	}
 	free(msg->attachments);
 	msg->attachments = NULL;
 	msg->nAttachments = 0;
+	free(msg->mentions);
+	msg->mentions = NULL;
+	msg->nMentions = 0;
 }
 
 void FreeMessageObject(YampMessage* msg) {
@@ -1231,6 +1885,10 @@ YampMessage* CreateMessageTypeFromID(char* id) {
 		int nAttachments = ListAttachmentObjectsForID(id, &attachments);
 		msg.attachments = attachments;
 		msg.nAttachments = nAttachments;
+		YampMention** mentions;
+		int nMentions = ListMentionObjects(id, &mentions);
+		msg.mentions = mentions;
+		msg.nMentions = nMentions;
 		strcpy(msg.channel, sqlite3_column_text(stmt, 6));
 		YampMessage* heapmsg = AllocMessageType(msg);
 		sqlite3_finalize(stmt);
@@ -1272,6 +1930,12 @@ cJSON* CreateMessageObject(YampMessage* msg) {
 		cJSON_AddItemToObject(object, "attachments",
 							  ListAttachmentsJSON(msg->id));
 	}
+	if (msg->reactions && msg->nReactions) {
+		// do the json thing first and call here
+	}
+	if (msg->mentions && msg->nMentions) {
+		cJSON_AddItemToObject(object, "mentions", ListMentionsJSON(msg->id));
+	}
 	return object;
 }
 void InsertMessage(YampMessage* msg) {
@@ -1297,6 +1961,14 @@ void InsertMessage(YampMessage* msg) {
 	if (msg->attachments && msg->nAttachments) {
 		for (int i = 0; i < msg->nAttachments; i++) {
 			InsertAttachmentForMessageID(msg->id, msg->attachments[i]);
+		}
+	}
+	if (msg->mentions && msg->nMentions) {
+		for (int i = 0; i < msg->nMentions; i++) {
+			if (strcmp(msg->mentions[i]->mid, msg->id) != 0) {
+				continue; // someones attempting to spoof msg ids?
+			}
+			InsertMention(msg->mentions[i]);
 		}
 	}
 }
@@ -1737,8 +2409,8 @@ int DeleteSpaceChannel(const char* space_id, const char* channel_id) {
 	free(parent);
 	YampUser** users;
 	int n = ListSpaceMembersObjectsFromID(space_id, &users);
-	for(int i = 0; i<n; i++){
-		PushChannelDeleted(users[i]->id,channel_id);
+	for (int i = 0; i < n; i++) {
+		PushChannelDeleted(users[i]->id, channel_id);
 	}
 	FreeChannelObject(ch);
 	return 1;
@@ -2230,16 +2902,16 @@ cJSON* GetMessageHistoryPage(const char* where, const char* before, int limit) {
 		CreateUserObjectFromID(author, &msg.author);
 		snprintf(msg.id, sizeof(msg.id), "%s", id ? id : "");
 		snprintf(msg.channel, sizeof(msg.channel), "%s", where);
-		msg.content = (char*)(content ? content : "");
+		msg.content = dup0(content ? content : "");
 		msg.type = sqlite3_column_int(stmt, 3);
 		if (reply && *reply)
 			msg.reply = CreateMessageTypeFromID(reply);
 		msg.timestamp = sqlite3_column_int(stmt, 5);
 		msg.nAttachments =
 			ListAttachmentObjectsForID((char*)id, &msg.attachments);
+		msg.nMentions = ListMentionObjects((char*)id, &msg.mentions);
 		cJSON* obj = CreateMessageObject(&msg);
-		for (int i = 0; i < msg.nAttachments; i++)
-			FreeAttachmentObject(msg.attachments[i]);
+		FreeMessageFields(&msg);
 		free(msg.attachments);
 		if (!obj) {
 			rc = SQLITE_ERROR;
@@ -2280,7 +2952,7 @@ int PushEvent(Connection con, char* event, cJSON* data) {
 int PushEventToUser(char* toID, char* event, cJSON* data) {
 	YampUser search;
 	strcpy(search.id, toID);
-	const YampUser* usr = hashmap_get(UsersByID, &search);
+	const YampUser* usr = FindUserByID(toID);
 	if (usr) {
 		UserSession* ses = usr->sessions;
 		int ret = 1;
@@ -2324,8 +2996,8 @@ int PushStatusUpdate(char* toWho, char* who, YampStatus* status) {
 }
 
 int PushNewSpace(char* who, char* space_id) {
-	cJSON* body = NULL;
-	if (!CreateSpaceObjectFromID(space_id, &body))
+	cJSON* body = CreateSpaceJSONFromID(space_id);
+	if (!body)
 		return 0;
 	return PushEventToUser(who, "NewSpace", body);
 }
@@ -2410,7 +3082,15 @@ int PushProfileUpdate(char* toID, char* fromID) {
 		return 0;
 	return PushEventToUser(toID, "ProfileUpdate", body);
 }
-
+int PushSpaceUpdate(char* user, char* space_id) {
+	cJSON* body = NULL;
+	body = CreateSpaceJSONFromID(space_id);
+	if (body) {
+		return PushEventToUser(user, "SpaceUpdate", body);
+	} else {
+		return 0;
+	}
+}
 // Shared by JoinChannel / LeftChannel / Typing, which have identical payloads
 static int PushUserChannelEvent(char* toID, char* fromID, char* channel,
 								const char* event) {

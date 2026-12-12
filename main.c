@@ -52,13 +52,10 @@ int epfd = -1;
 void DisconnectClient(Connection* c) {
 	int sd = c->fd;
 
-	YampUser* usr = FindUserByFD(sd);
-	if (usr) {
-		int cnt;
-		UserSession* ses = FindSessionByFD(sd);
-		if (!ses) {
-			return;
-		}
+	UserSession* ses = FindSessionByFD(sd);
+	if (ses) {
+		YampUser* usr = ses->user;
+		hashmap_delete(UserSessionsByFD, &ses);
 		if (ses->prev)
 			ses->prev->next = ses->next;
 		else
@@ -67,21 +64,21 @@ void DisconnectClient(Connection* c) {
 			ses->next->prev = ses->prev;
 		free(ses->device);
 		free(ses->token);
+		free(ses);
 
-		if (!usr->sessions) { // last device gone
+		if (!usr->sessions) { // last device
+			int cnt = 0;
 			char** relatedpeople = CollectRelatedUserIDs(usr->id, 0, &cnt);
 			YampStatus* offline_stat = CreateOfflineStatus();
-			for (int j = 0; j < cnt; j++) {
+			for (int j = 0; j < cnt; j++)
 				PushStatusUpdate(relatedpeople[j], usr->id, offline_stat);
-			}
 			FreeStatusObject(offline_stat);
 			FreeStrList(relatedpeople, cnt);
 
-			hashmap_delete(UsersByID, usr);
-			hashmap_delete(UsersByName, usr);
+			hashmap_delete(UsersByID, &usr);
+			hashmap_delete(UsersByName, &usr);
 			FreeUserObject(usr);
 		}
-		hashmap_delete(UserSessionsByFD, ses);
 	}
 
 	epoll_ctl(epfd, EPOLL_CTL_DEL, sd, NULL);
@@ -98,8 +95,6 @@ void DisconnectClient(Connection* c) {
 	}
 	free(c);
 }
-
-
 
 int dir_exists(const char* path) {
 	struct stat st;
@@ -154,15 +149,16 @@ int main() {
 						"properly formatted TOML and readable?\n");
 		return -1;
 	}
-	UsersByName = hashmap_new(sizeof(YampUser), 256, 0, 0, hmap_username_hash,
+	UsersByName = hashmap_new(sizeof(YampUser*), 256, 0, 0, hmap_username_hash,
 							  hmap_username_compare, hmap_username_free, NULL);
-	UsersByID = hashmap_new(sizeof(YampUser), 256, 0, 0, hmap_userid_hash,
+	UsersByID = hashmap_new(sizeof(YampUser*), 256, 0, 0, hmap_userid_hash,
 							hmap_userid_compare, hmap_userid_free, NULL);
 	UserSessionsByFD =
-		hashmap_new(sizeof(UserSession), 256, 0, 0, hmap_session_hash,
+		hashmap_new(sizeof(UserSession*), 256, 0, 0, hmap_session_hash,
 					hmap_session_compare, hmap_session_free, NULL);
 
 	sqlite3_open("yamp.db", &DB);
+	sqlite3_exec(DB, "PRAGMA foreign_keys = ON;", NULL, NULL, NULL);
 	int db_init_fd = open("yamp.db.sql", O_RDONLY);
 	if (db_init_fd == -1) {
 		perror("open yamp.db.sql");
@@ -285,8 +281,8 @@ int main() {
 	struct epoll_event events[64];
 
 	while (1) {
-		// process a chunk of 64 at a time, the while loop will eventually make
-		// it process them all
+		// process a chunk of 64 at a time, the while loop will eventually
+		// make it process them all
 		int n = epoll_wait(epfd, events, 64, -1);
 		if (n < 0) {
 			if (errno == EINTR)

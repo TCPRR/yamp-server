@@ -12,3 +12,7 @@ typedef struct {
 } YampConfig;
 extern YampConfig config;
 int LoadConfig();
+
+
+#define HISTORY_DEFAULT_LIMIT 50
+#define HISTORY_MAX_LIMIT 100

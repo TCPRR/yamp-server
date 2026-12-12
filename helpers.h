@@ -17,10 +17,16 @@ char* dup0(const char* s);
 
 char* MakeDMChannel(const char* a, const char* b);
 UserSession* FindSessionByFD(int fd);
+UserSession* FindSessionByConnection(Connection* con);
 YampUser* FindUserByFD(int fd);
+YampUser* FindUserByID(const char* id);
 void hmap_session_free(void* item);
 char** CollectRelatedUserIDs(const char* selfid, int includeSelf, int* count);
 void FreeStrList(char** arr, int cnt);
 char** CollectChannelMemberIDs(const char* channel, int chtype,
 									  int* count);
 void FreeIDList(char** list, int n);
+
+FieldState ReadNullableString(const cJSON* obj, const char* key,
+									 const char** out);
+FieldState ReadNullableInt(const cJSON* obj, const char* key, int* out);
