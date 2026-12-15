@@ -112,7 +112,7 @@ int ProcessRequest(char* payload, char** response, int sockid,
 		cJSON_AddStringToObject(responsebuild, "type", "response");
 		cJSON* reqid = cJSON_GetObjectItem(WireParsed, "request_id");
 		if (reqid) {
-			cJSON_AddItemToObject(responsebuild, "reqid",
+			cJSON_AddItemToObject(responsebuild, "request_id",
 								  cJSON_Duplicate(reqid, cJSON_True));
 		}
 		char* endpoint =
