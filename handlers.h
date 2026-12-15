@@ -1,4 +1,10 @@
 #pragma once
+
+#define YAMP_SPACE_WITH_CHANNELS  (1u << 0)
+#define YAMP_SPACE_WITH_ROLES     (1u << 1)
+#define YAMP_SPACE_WITH_COUNTS    (1u << 2)
+#define YAMP_SPACE_WITH_PERMS  (1u << 3)
+
 #include <cjson/cJSON.h>
 #include "types.h"
 #include "globals.h"
@@ -35,7 +41,10 @@ int PushProfileUpdate(char* toID, char* fromID);
 
 // Space Objects
 YampSpace* CreateSpaceObjectFromID(char* id);
+YampSpace* CreateSpaceObjectFromIDEx(const char* id, const char* viewer,
+                                     uint32_t with);
 cJSON* CreateSpaceJSONFromID(char* id);
+cJSON* CreateSpaceJSONFromIDEx(const char* id, const char* viewer, uint32_t with);
 cJSON* CreateSpaceJSON(YampSpace* in);
 void FreeSpaceObject(YampSpace* in);
 YampSpace* DupSpaceObject(YampSpace* in);
@@ -134,6 +143,7 @@ void InsertMessage(YampMessage* msg);
 
 cJSON* GetMessageHistoryPage(const char* where, const char* before, int limit);
 cJSON* GetMessageHistory(char* where);
+char* GetLastMessageID(const char* channel_id);
 
 
 // Roles & Security
@@ -151,6 +161,14 @@ int RevokeRole(const char* rid, const char* sid, const char* uid);
 int UpdateRole(const char* sid, const char* rid, const char* name,
 			   int set_perm, YampPerms perm);
 int MoveRole(const char* sid, const char* rid, int new_idx, int* final_idx);
+YampRole* GetUserTopRoleObject(const char* uid, const char* sid);
+int ListUserRoleObjectsInSpace(const char* uid, const char* sid,
+							   int include_base, YampRole*** out);
+int ListUserRoleObjectsInSpace(const char* uid, const char* sid,
+                               int include_base, YampRole*** out);
+void FreeRoleArray(YampRole** arr, int n);
+void FreeRoleObject(YampRole* r);
+cJSON* CreateRolesArrayJSON(YampRole* const* roles, int n);
 
 // Mentions
 int InsertMention(YampMention* mention);

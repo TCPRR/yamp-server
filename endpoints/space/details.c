@@ -28,6 +28,6 @@ int OnGetSpaceDetailsEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 __attribute__((constructor)) static void RegisterGetSpaceDetailsEndpoint(void) {
     EndpointHandler h = {.endpoint = "GetSpaceDetails",
                          .cb = OnGetSpaceDetailsEndpoint,
-                         .RequiresAuth = 0};
+                         .RequiresAuth = 1};
     RegisterEndpoint(&h);
 }

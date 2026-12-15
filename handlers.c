@@ -117,6 +117,7 @@ YampStatus* ParseStatusJSON(cJSON* status) {
 		dup0(cJSON_GetStringValue(cJSON_GetObjectItem(status, "rpc_name")));
 	return stat;
 }
+
 void FreeStatusFields(YampStatus* stat) {
 	if (!stat) {
 		return;
@@ -335,6 +336,11 @@ YampSpace* DupSpaceObject(YampSpace* in) {
 	return heapspace;
 }
 void FreeSpaceObject(YampSpace* in) {
+	FreeRoleArray(in->roles, in->nRoles);
+	FreeRoleArray(in->ownRoles, in->nOwnRoles);
+	for (int i = 0; i < in->nChannels; i++)
+		FreeChannelObject(in->channels[i]);
+	free(in->channels);
 	free(in->name);
 	free(in->displayname);
 	free(in->icon);
@@ -371,6 +377,25 @@ YampSpace* CreateSpaceObjectFromID(char* id) {
 	}
 	sqlite3_finalize(stmt);
 }
+// please use the Ex variant now
+YampSpace* CreateSpaceObjectFromIDEx(const char* id, const char* viewer,
+									 uint32_t with) {
+	YampSpace* spc = CreateSpaceObjectFromID(id);
+	if (!spc) {
+		return NULL;
+	}
+	if (with & YAMP_SPACE_WITH_CHANNELS) {
+		spc->nChannels = CreateChannelsListFromID(id, NULL, &spc->channels);
+	}
+	if (with & YAMP_SPACE_WITH_ROLES) {
+		spc->nRoles = ListRoleObjectsFromSpaceID(id, &spc->roles);
+	}
+	if (with & YAMP_SPACE_WITH_PERMS) {
+		spc->nOwnRoles =
+			ListUserRoleObjectsInSpace(viewer, id, 1, &spc->ownRoles);
+	}
+	return spc;
+}
 int IsSpaceOwner(char* space_id, char* id) {
 	const char* sql = "SELECT 1 FROM "
 					  "spaces WHERE owner = ? AND id "
@@ -402,10 +427,35 @@ cJSON* CreateSpaceJSON(YampSpace* in) {
 	cJSON_AddNullableStringToObject(out, "description", in->description);
 	cJSON_AddNullableStringToObject(out, "owner", in->owner);
 	cJSON_AddNumberToObject(out, "type", in->type);
+	if (in->roles && in->nRoles > 0) {
+		cJSON* r = CreateRolesArrayJSON(in->roles, in->nRoles);
+		if (r)
+			cJSON_AddItemToObject(out, "roles", r);
+	}
+	if (in->ownRoles && in->nOwnRoles > 0) {
+		cJSON* r = CreateRolesArrayJSON(in->ownRoles, in->nOwnRoles);
+		if (r)
+			cJSON_AddItemToObject(out, "own_roles", r);
+	}
+	if (in->channels && in->nChannels > 0) {
+		cJSON* arr = cJSON_AddArrayToObject(out, "channels");
+		for (int i = 0; i < in->nChannels; i++)
+			cJSON_AddItemToArray(arr, CreateChannelJSON(in->channels[i]));
+	}
 	return out;
 }
 cJSON* CreateSpaceJSONFromID(char* id) {
 	YampSpace* space = CreateSpaceObjectFromID(id);
+	if (!space) {
+		return NULL;
+	}
+	cJSON* out = CreateSpaceJSON(space);
+	FreeSpaceObject(space);
+	return out;
+}
+cJSON* CreateSpaceJSONFromIDEx(const char* id, const char* viewer,
+							   uint32_t with) {
+	YampSpace* space = CreateSpaceObjectFromIDEx(id, viewer, with);
 	if (!space) {
 		return NULL;
 	}
@@ -676,16 +726,14 @@ int CreateRole(char* space_id, int idx, char* name, char* init_id,
 	int processed_idx = 0;
 	if (idx == -1) {
 		const char* sql =
-			"SELECT idx FROM \"roles\" ORDER BY idx DESC LIMIT 1;";
+			"SELECT COALESCE(MAX(\"idx\"), -1) + 1 FROM \"roles\" "
+			"WHERE \"space-id\" = ?";
 		sqlite3_stmt* stmt;
 		if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
 			return 0;
-		int rc = sqlite3_step(stmt);
-		if (rc == SQLITE_ROW) {
+		sqlite3_bind_text(stmt, 1, space_id, -1, SQLITE_STATIC);
+		if (sqlite3_step(stmt) == SQLITE_ROW)
 			processed_idx = sqlite3_column_int(stmt, 0);
-		} else {
-			// stay 0, the init val
-		}
 		sqlite3_finalize(stmt);
 	} else {
 		processed_idx = idx;
@@ -792,9 +840,84 @@ int GetRoleManageContext(char* uid, char* sid, int* top) {
 	sqlite3_bind_text(stmt, 2, sid, -1, SQLITE_STATIC);
 	*top = 0;
 	if (sqlite3_step(stmt) == SQLITE_ROW)
-		*top = sqlite3_column_int(stmt, 0);
+		*top = sqlite3_column_int(stmt, 0)-1;
 	sqlite3_finalize(stmt);
 	return 1;
+}
+/*****************************************************************
+	int ListUserRoleObjectsInSpace
+	@param uid			User ID
+	@param sid			Space ID
+	@param include_base	Also include the base role (idx 0), like
+						GetUserPermsInSpace does
+	@param out			Heap array of YampRole*, ordered by idx ASC
+						(FreeRoleArray as the caller)
+	@return count, or -1 on error
+*****************************************************************/
+int ListUserRoleObjectsInSpace(const char* uid, const char* sid,
+							   int include_base, YampRole*** out) {
+	const char* sql =
+		"SELECT r.id,r.name,r.idx,r.perm FROM roles r "
+		"WHERE r.\"space-id\"=?2 AND ((?3 AND r.idx=0) OR r.id IN "
+		"  (SELECT \"role-id\" FROM \"user-role\" "
+		"   WHERE \"user-id\"=?1 AND \"space-id\"=?2)) "
+		"ORDER BY r.idx ASC";
+	sqlite3_stmt* stmt;
+	*out = NULL;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return -1;
+	sqlite3_bind_text(stmt, 1, uid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, sid, -1, SQLITE_STATIC);
+	sqlite3_bind_int(stmt, 3, include_base ? 1 : 0);
+
+	YampRole** arr = NULL;
+	int n = 0, cap = 0;
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		if (n == cap) {
+			cap = cap ? cap * 2 : 8;
+			YampRole** g = realloc(arr, cap * sizeof *arr);
+			if (!g)
+				goto fail;
+			arr = g;
+		}
+		YampRole* r = RoleFromRow(stmt);
+		if (!r)
+			goto fail;
+		arr[n++] = r;
+	}
+	sqlite3_finalize(stmt);
+	*out = arr;
+	return n;
+
+fail:
+	FreeRoleArray(arr, n);
+	sqlite3_finalize(stmt);
+	return -1;
+}
+
+/*****************************************************************
+	YampRole* GetUserTopRoleObject
+	Highest idx role the user has been granted in the space.
+	Does not return the base role; NULL if they have no granted role.
+	(HEAP! FreeRoleObject as the caller)
+*****************************************************************/
+YampRole* GetUserTopRoleObject(const char* uid, const char* sid) {
+	const char* sql = "SELECT r.id,r.name,r.idx,r.perm FROM roles r "
+					  "WHERE r.\"space-id\"=?2 AND r.id IN "
+					  "  (SELECT \"role-id\" FROM \"user-role\" "
+					  "   WHERE \"user-id\"=?1 AND \"space-id\"=?2) "
+					  "ORDER BY r.idx DESC LIMIT 1";
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return NULL;
+	sqlite3_bind_text(stmt, 1, uid, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 2, sid, -1, SQLITE_STATIC);
+
+	YampRole* r = NULL;
+	if (sqlite3_step(stmt) == SQLITE_ROW)
+		r = RoleFromRow(stmt);
+	sqlite3_finalize(stmt);
+	return r;
 }
 // A full uint64_t bitmask leaves no space for the function success, so we use
 // an out parameter for the value instead
@@ -856,12 +979,11 @@ int RevokeRole(const char* rid, const char* sid, const char* uid) {
 	sqlite3_finalize(stmt);
 	return ok;
 }
-int UpdateRole(const char* sid, const char* rid, const char* name,
-			   int set_perm, YampPerms perm) {
-	const char* sql =
-		"UPDATE roles SET name=COALESCE(?3,name), "
-		"perm=CASE WHEN ?4 THEN ?5 ELSE perm END "
-		"WHERE \"space-id\"=?1 AND id=?2";
+int UpdateRole(const char* sid, const char* rid, const char* name, int set_perm,
+			   YampPerms perm) {
+	const char* sql = "UPDATE roles SET name=COALESCE(?3,name), "
+					  "perm=CASE WHEN ?4 THEN ?5 ELSE perm END "
+					  "WHERE \"space-id\"=?1 AND id=?2";
 	sqlite3_stmt* stmt;
 	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
 		return 0;
@@ -873,7 +995,8 @@ int UpdateRole(const char* sid, const char* rid, const char* name,
 		sqlite3_bind_null(stmt, 3);
 	sqlite3_bind_int(stmt, 4, set_perm);
 	sqlite3_bind_int64(stmt, 5, (sqlite3_int64)perm);
-	int ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(DB) > 0; // if anything even happened lmao
+	int ok = sqlite3_step(stmt) == SQLITE_DONE &&
+			 sqlite3_changes(DB) > 0; // if anything even happened lmao
 	sqlite3_finalize(stmt);
 	return ok;
 }
@@ -1208,31 +1331,92 @@ fail:
 	cJSON_Delete(array);
 	return 0;
 }
-cJSON* CreateSpacesListJSONFromID(const char* name) {
 
-	const char* sql =
-		"SELECT \"space-id\" FROM \"user-space\" WHERE \"user-id\" = ?";
+
+void FreeSpaceArray(YampSpace** arr, int n) {
+	for (int i = 0; i < n; i++)
+		FreeSpaceObject(arr[i]);
+	free(arr);
+}
+
+/*****************************************************************
+	int ListSpaceObjectsFromUserIDEx
+	@param uid		User whose joined spaces are listed
+	@param with		YAMP_SPACE_WITH_* flags
+	@param out		Heap array of YampSpace*, ordered by the user's
+					space position (FreeSpaceArray as the caller)
+	@return count, or -1 on error
+*****************************************************************/
+int ListSpaceObjectsFromUserIDEx(const char* uid, uint32_t with,
+								 YampSpace*** out) {
+	const char* sql = "SELECT \"space-id\" FROM \"user-space\" "
+					  "WHERE \"user-id\" = ? ORDER BY \"pos\" ASC";
 	sqlite3_stmt* stmt;
+	*out = NULL;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return -1;
+	sqlite3_bind_text(stmt, 1, uid, -1, SQLITE_STATIC);
 
-	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK) {
-		return 0;
+	YampSpace** arr = NULL;
+	int n = 0, cap = 0;
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		const char* sid = (const char*)sqlite3_column_text(stmt, 0);
+		if (!sid)
+			continue;
+		if (n == cap) {
+			cap = cap ? cap * 2 : 8;
+			YampSpace** g = realloc(arr, cap * sizeof *arr);
+			if (!g)
+				goto fail;
+			arr = g;
+		}
+		YampSpace* s = CreateSpaceObjectFromIDEx(sid, uid, with);
+		if (!s)
+			continue; // dangling membership row, skip it
+		arr[n++] = s;
 	}
+	sqlite3_finalize(stmt);
+	*out = arr;
+	return n;
 
-	sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT);
+fail:
+	FreeSpaceArray(arr, n);
+	sqlite3_finalize(stmt);
+	return -1;
+}
 
-	cJSON* array = cJSON_CreateArray();
-	for (int rc = sqlite3_step(stmt); rc == SQLITE_ROW;
-		 rc = sqlite3_step(stmt)) {
-		cJSON* userObj =
-			CreateSpaceJSONFromID((char*)sqlite3_column_text(stmt, 0));
-		if (userObj) {
-			cJSON_AddItemToArray(array, userObj);
+cJSON* CreateSpacesArrayJSON(YampSpace* const* spaces, int n) {
+	cJSON* arr = cJSON_CreateArray();
+	if (!arr)
+		return NULL;
+	for (int i = 0; i < n; i++) {
+		cJSON* o = CreateSpaceJSON(spaces[i]);
+		if (!o || !cJSON_AddItemToArray(arr, o)) {
+			cJSON_Delete(o);
+			cJSON_Delete(arr);
+			return NULL;
 		}
 	}
+	return arr;
+}
 
-	sqlite3_finalize(stmt);
+cJSON* CreateSpacesListJSONFromIDEx(const char* id, const char* viewer,
+									uint32_t with) {
+	YampSpace** spaces;
+	int n = ListSpaceObjectsFromUserIDEx(id, with, &spaces);
+	if (n < 0)
+		return NULL;
+	cJSON* arr = CreateSpacesArrayJSON(spaces, n);
+	FreeSpaceArray(spaces, n);
+	return arr;
+}
 
-	return array;
+// The user is their own viewer here, with every flag on
+cJSON* CreateSpacesListJSONFromID(const char* id) {
+	return CreateSpacesListJSONFromIDEx(id, id,
+										YAMP_SPACE_WITH_CHANNELS |
+											YAMP_SPACE_WITH_ROLES |
+											YAMP_SPACE_WITH_PERMS);
 }
 
 typedef struct {
@@ -2092,6 +2276,28 @@ char* JoinUsernames(const YampUser* people, int n) {
 	*p = '\0';
 	return out;
 }
+// Returns the newest message id in a channel, or NULL if it has none
+// HEAP! free as the caller!!!!!! AAAA
+char* GetLastMessageID(const char* channel_id) {
+	if (!channel_id)
+		return NULL;
+
+	const char* sql = "SELECT \"id\" FROM \"messages\" WHERE \"channel\" = ? "
+					  "ORDER BY \"timestamp\" DESC, rowid DESC LIMIT 1";
+	sqlite3_stmt* stmt;
+	if (sqlite3_prepare_v2(DB, sql, -1, &stmt, NULL) != SQLITE_OK)
+		return NULL;
+	sqlite3_bind_text(stmt, 1, channel_id, -1, SQLITE_STATIC);
+
+	char* out = NULL;
+	if (sqlite3_step(stmt) == SQLITE_ROW) {
+		const char* s = (const char*)sqlite3_column_text(stmt, 0);
+		if (s)
+			out = strdup(s);
+	}
+	sqlite3_finalize(stmt);
+	return out;
+}
 uint64_t GetChannelTypeFromID(const char* id) {
 	const char* sql = "SELECT type FROM unified_channels WHERE id=?";
 	sqlite3_stmt* stmt;
@@ -2181,6 +2387,7 @@ YampChannel* CreateDMChannelObjectFromID(const char* id) {
 
 	snprintf(ch->id, sizeof ch->id, "%s", id);
 	ch->type = YAMP_DM;
+	ch->last_msg = GetLastMessageID(id);
 	ch->npeople = 2;
 
 	if (!CreateUserObjectFromID(usr1, &ch->people[0]) ||
@@ -2219,6 +2426,7 @@ YampChannel* CreateGCChannelObjectFromID(const char* id) {
 	ch->name = dup0((const char*)sqlite3_column_text(stmt, 0));
 	ch->owner = dup0((const char*)sqlite3_column_text(stmt, 1));
 	ch->icon = dup0((const char*)sqlite3_column_text(stmt, 2));
+	ch->last_msg = GetLastMessageID(id);
 	sqlite3_finalize(stmt);
 
 	YampUser** members = NULL;
@@ -2450,6 +2658,7 @@ YampChannel* CreateSpaceChannelObjectFromID(const char* id) {
 	ch->parent =
 		dup0((const char*)sqlite3_column_text(stmt, 3)); // NULL if top-level
 	ch->space = dup0((const char*)sqlite3_column_text(stmt, 4));
+	ch->last_msg = GetLastMessageID(id);
 	sqlite3_finalize(stmt);
 	stmt = NULL;
 
@@ -2520,6 +2729,7 @@ void FreeChannelObject(YampChannel* ch) {
 	free(ch->icon);
 	free(ch->space);
 	free(ch->owner);
+	free(ch->last_msg);
 	for (int i = 0; i < ch->npeople; i++) {
 		FreeUserObject(ch->people[i]);
 	}
@@ -2545,6 +2755,8 @@ cJSON* CreateChannelJSON(YampChannel* channel) {
 	cJSON_AddNullableStringToObject(chjson, "parent", channel->parent);
 	cJSON_AddNullableStringToObject(chjson, "owner", channel->owner);
 	cJSON_AddNullableStringToObject(chjson, "space", channel->space);
+	cJSON_AddNullableStringToObject(chjson, "last_message_id",
+									channel->last_msg);
 	if (channel->nchildren && channel->children) {
 		cJSON* children = cJSON_CreateArray();
 		for (int i = 0; i < channel->nchildren; i++) {

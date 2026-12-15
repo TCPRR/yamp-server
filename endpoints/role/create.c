@@ -31,7 +31,7 @@ int OnCreateRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 
 	int top;
 	int err = GetRoleManageContext(usr->id, space, &top);
-	if (err != 1) {
+	if (!err) {
 		return YAMP_FORBIDDEN;
 	}
 
@@ -46,7 +46,7 @@ int OnCreateRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 	if (idx == 0) {
 		return YAMP_MALFORMED_REQUEST; // 0 is the base role
 	}
-	if (top < 1) { // keep the base role safe
+	if (top < 0) { // keep the base role safe
 		return YAMP_FORBIDDEN;
 	}
 	if (top != INT_MAX && (idx == -1 || idx > top)) {

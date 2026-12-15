@@ -81,16 +81,6 @@ typedef struct {
 	YampPerms perms;
 } YampRole;
 
-typedef struct {
-	char id[17];
-	char* owner;
-	char* name;
-	char* displayname;
-	char* icon;
-	char* banner;
-	char* description;
-	int type;
-} YampSpace;
 typedef struct{
 	char* key;
 	char* val;
@@ -106,11 +96,28 @@ typedef struct YampChannel {
 	struct YampChannel** children;
 	int nchildren;
 	int pos;
-	char last_msg[16+1];
+	char* last_msg;
 	char* parent;
 	int npeople;
 	YampUser** people;
 } YampChannel;
+
+typedef struct {
+	char id[17];
+	char* owner;
+	char* name;
+	char* displayname;
+	char* icon;
+	char* banner;
+	char* description;
+	int type;
+	YampChannel** channels; // optional
+	int nChannels; // optional
+	YampRole** roles; // optional
+	YampRole** ownRoles; // optional
+	int nRoles; // optional
+	int nOwnRoles; // optional
+} YampSpace;
 
 
 typedef struct{

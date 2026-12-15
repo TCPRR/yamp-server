@@ -14,7 +14,8 @@ int OnCreateSpaceInviteEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 
 	char* space =
 		cJSON_GetStringValue(cJSON_GetObjectItem(PayloadParsed, "space"));
-    return YAMP_MALFORMED_REQUEST;
+	if(!space)
+    	return YAMP_MALFORMED_REQUEST;
 	UserSession* usrses = FindSessionByConnection(con);
 	YampUser* usr = usrses->user;
 	if (IsInSpaceViaUserID(usr->id, space)) {

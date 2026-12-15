@@ -27,7 +27,7 @@ int OnRevokeRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 
 	int top;
 	int err = GetRoleManageContext(usr->id, space, &top);
-	if (err != YAMP_OK) {
+	if (!err) {
 		return err;
 	}
 	int idx;

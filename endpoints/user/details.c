@@ -26,6 +26,6 @@ int OnGetUserDetailsEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 __attribute__((constructor)) static void RegisterGetUserDetailsEndpoint(void) {
     EndpointHandler h = {.endpoint = "GetUserDetails",
                          .cb = OnGetUserDetailsEndpoint,
-                         .RequiresAuth = 0};
+                         .RequiresAuth = 1};
     RegisterEndpoint(&h);
 }

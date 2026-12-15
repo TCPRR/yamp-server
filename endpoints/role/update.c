@@ -32,15 +32,14 @@ int OnUpdateRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 
 	int top;
 	int err = GetRoleManageContext(usr->id, space, &top);
-	if (err != YAMP_OK) {
-		return err;
+	if (!err) {
+		return YAMP_INTERNAL_ERROR;
 	}
 	int idx;
 	if (!GetRoleIdx(space, role, &idx)) {
 		return YAMP_NO_SUCH_OBJECT;
 	}
-	// the base role (idx 0) is editable, but only by someone above it WITH permissions to manage roles
-	if (idx >= top) {
+	if (top < idx) {
 		return YAMP_FORBIDDEN;
 	}
 
@@ -48,10 +47,10 @@ int OnUpdateRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 	if (permstr) {
 		perms = (YampPerms)strtoull(permstr, NULL, 10);
 		YampPerms mine;
-		GetUserPermsInSpace(usr->id, space, &mine);
-		if (perms & ~mine) {
+		if (!GetUserPermsInSpace(usr->id, space, &mine))
+			return YAMP_INTERNAL_ERROR;
+		if (!(mine & YAMP_PERM_ADMINISTRATOR) && (perms & ~mine))
 			return YAMP_FORBIDDEN;
-		}
 	}
 	if (!UpdateRole(space, role, name, permstr != NULL, perms)) {
 		return YAMP_INTERNAL_ERROR;
