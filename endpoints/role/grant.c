@@ -38,7 +38,7 @@ int OnGrantRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 		return YAMP_FORBIDDEN;
 	}
 	if (!GrantRole(role, space, user)) {
-		return YAMP_NO_SUCH_OBJECT; // they alr had ts
+		return YAMP_OBJECT_ALREADY_EXISTS; // they alr had ts
 	}
 	return YAMP_OK;
 }
