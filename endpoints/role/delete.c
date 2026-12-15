@@ -38,6 +38,7 @@ int OnDeleteRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 	if (!DeleteRole(space, role)) {
 		return YAMP_INTERNAL_ERROR;
 	}
+	PushUpdatedRoles(space);
 	return YAMP_OK;
 }
 __attribute__((constructor)) static void RegisterDeleteRoleEndpoint(void) {

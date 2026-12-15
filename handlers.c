@@ -707,6 +707,10 @@ cJSON* ListRolesJSONFromSpaceID(const char* sid) {
 *****************************************************************/
 int CreateRole(char* space_id, int idx, char* name, char* init_id,
 			   YampPerms init_perms) {
+	if(idx == 0){
+		// do not shift the base role
+		return 0;
+	}
 	if (idx != -1) {
 		// reposition the roles
 		const char* psql = "UPDATE \"roles\" SET \"idx\" = \"idx\"+1 WHERE "
@@ -3213,6 +3217,21 @@ int PushNewSpace(char* who, char* space_id) {
 		return 0;
 	return PushEventToUser(who, "NewSpace", body);
 }
+int PushUpdatedRoles(char* space_id) {
+	int ok = 1;
+	YampUser** members = NULL;
+	int nPeople = ListSpaceMembersObjectsFromID(space_id,&members);
+	if(!nPeople && !members){
+		return 0;
+	}
+
+	cJSON* roles = ListRolesJSONFromSpaceID(space_id);
+	for(int i = 0; i<nPeople; i++){
+		ok &= PushEventToUser(members[i]->id, "RolesUpdated", roles);
+	}
+	FreeUserArray(members, nPeople);
+	return ok;
+}
 
 int PushNewChannel(char* user_id, YampChannel* ch) {
 	cJSON* channel = CreateChannelJSON(ch);
@@ -3285,7 +3304,7 @@ int PushSpaceMemberJoined(char* userid, char* member_id, char* space) {
 		return 0;
 	}
 	cJSON_AddItemToObject(body, "member", usr);
-	return PushEventToUser(userid, "SpaceMemberLeft", body);
+	return PushEventToUser(userid, "SpaceMemberJoined", body);
 }
 
 int PushProfileUpdate(char* toID, char* fromID) {

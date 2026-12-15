@@ -23,6 +23,11 @@ int OnUpdateRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 		cJSON_GetStringValue(cJSON_GetObjectItem(PayloadParsed, "name"));
 	char* permstr =
 		cJSON_GetStringValue(cJSON_GetObjectItem(PayloadParsed, "perms"));
+	cJSON* idxj = cJSON_GetObjectItem(PayloadParsed, "index");
+	if (idxj && !cJSON_IsNumber(idxj)) {
+		return YAMP_MALFORMED_REQUEST;
+	}
+
 	if (!space || !role) {
 		return YAMP_MALFORMED_REQUEST;
 	}
@@ -55,6 +60,23 @@ int OnUpdateRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 	if (!UpdateRole(space, role, name, permstr != NULL, perms)) {
 		return YAMP_INTERNAL_ERROR;
 	}
+	if (idxj) {
+		int top;
+		int err = GetRoleManageContext(usr->id, space, &top);
+		if (!err) {
+			return err;
+		}
+		int target = idxj->valueint;
+		// can't move a role at or above you, nor move one up to or past you
+		if (idx == 0 || idx >= top || target >= top) {
+			return YAMP_FORBIDDEN;
+		}
+		int final_idx;
+		if (!MoveRole(space, role, target, &final_idx)) {
+			return YAMP_INTERNAL_ERROR;
+		}
+	}
+	PushUpdatedRoles(space);
 	return YAMP_OK;
 }
 __attribute__((constructor)) static void RegisterUpdateRoleEndpoint(void) {

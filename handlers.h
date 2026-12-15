@@ -81,6 +81,7 @@ int IsSpaceNameExisting(const char* space);
 char* GetSpaceIDFromName(char* name);
 char* GetUserIDFromName(char* name);
 int PushNewSpace(char* who, char* space_id);
+int PushUpdatedRoles(char* space_id);
 int PushNewChannel(char* user_id, YampChannel* ch);
 int PushChannelUpdated(char* user_id, YampChannel* ch);
 int PushChannelDeleted(char* user_id, char* ch);

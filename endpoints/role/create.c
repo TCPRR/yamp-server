@@ -60,6 +60,7 @@ int OnCreateRoleEndpoint(cJSON* PayloadParsed, cJSON* responsepayload,
 	if (!CreateRole(space, idx, name, id, perms)) {
 		return YAMP_INTERNAL_ERROR;
 	}
+	PushUpdatedRoles(space);
 	cJSON_AddStringToObject(responsepayload, "id", id);
 	return YAMP_OK;
 }
